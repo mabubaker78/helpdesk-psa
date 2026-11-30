@@ -1,0 +1,1 @@
+export type Role = 'ADMIN' | 'TEAMLEAD' | 'EMPLOYEE' | 'CUSTOMER';
