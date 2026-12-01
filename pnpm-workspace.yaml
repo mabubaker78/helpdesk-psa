@@ -5,3 +5,4 @@ allowBuilds:
   '@parcel/watcher': false
   prisma: true
   '@prisma/engines': true
+  esbuild: false
