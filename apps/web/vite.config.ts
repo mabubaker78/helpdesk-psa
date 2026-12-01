@@ -10,4 +10,15 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
+  server: {
+    proxy: {
+      // /api/* an die NestJS-API weiterleiten – wie später Nginx.
+      // Der Browser sieht nur localhost:5173 (gleiche Origin, kein CORS).
+      '/api': {
+        target: 'http://localhost:3000',
+        // X-Forwarded-For setzen, damit die API die Client-IP kennt (Rate Limiting)
+        xfwd: true,
+      },
+    },
+  },
 })
