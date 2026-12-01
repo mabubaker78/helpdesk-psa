@@ -11,6 +11,7 @@ import { ALLOW_ANONYMOUS_KEY } from './allow-anonymous.decorator';
 import type { Auth } from './auth';
 import { AUTH } from './auth.constants';
 import type { AuthenticatedRequest } from './current-session.decorator';
+import { setTenantContext } from '../tenant/tenant-context';
 
 /**
  * Globaler Guard (registriert im AuthModule): Jede Nest-Route braucht eine
@@ -48,6 +49,10 @@ export class AuthGuard implements CanActivate {
 
     // 3. Session an die Anfrage hängen, damit @CurrentSession() sie findet.
     request.authSession = session;
+
+    // 4. Tenant und Nutzer in den Request-Kontext legen (Mandanten-Trennung).
+    //    Die tenantId kommt nur aus der Session, nie aus Body, Query oder Header.
+    setTenantContext(session.user.tenantId, session.user.id);
     return true;
   }
 }
