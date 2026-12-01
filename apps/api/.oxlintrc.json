@@ -2,8 +2,25 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "rules": {
     "typescript/no-explicit-any": "off",
-    "typescript/no-floating-promises": "error"
+    "typescript/no-floating-promises": "error",
+    "no-restricted-imports": [
+      "error",
+      {
+        "patterns": [
+          {
+            "group": ["**/auth-prisma.service", "**/auth-prisma.service.js"],
+            "message": "AuthPrismaService ist nur für Better Auth (src/auth/). Fachcode nutzt TENANT_PRISMA."
+          }
+        ]
+      }
+    ]
   },
+  "overrides": [
+    {
+      "files": ["src/auth/**"],
+      "rules": { "no-restricted-imports": "off" }
+    }
+  ],
   "env": {
     "node": true
   }

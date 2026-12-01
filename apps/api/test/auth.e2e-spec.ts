@@ -5,8 +5,8 @@ import request from 'supertest';
 import { AppModule } from './../src/app.module';
 import type { Auth } from './../src/auth/auth';
 import { AUTH } from './../src/auth/auth.constants';
-import { PrismaService } from './../src/prisma/prisma.service';
 import { configureApp } from './../src/setup-app';
+import { createSystemPrisma, resetRateLimits } from './system-prisma';
 
 /**
  * Login → /api/me → Logout gegen die echte App und die lokale Datenbank.
@@ -17,7 +17,7 @@ describe('Login mit E-Mail und Passwort (e2e)', () => {
   const email = `e2e-${randomUUID()}@example.com`;
 
   let app: NestExpressApplication;
-  let prisma: PrismaService;
+  let prisma: ReturnType<typeof createSystemPrisma>;
   let origin: string;
   let tenantId: string;
   let userId: string;
@@ -28,7 +28,8 @@ describe('Login mit E-Mail und Passwort (e2e)', () => {
     configureApp(app);
     await app.init();
 
-    prisma = app.get(PrismaService);
+    prisma = createSystemPrisma();
+    await resetRateLimits(prisma);
     const auth = app.get<Auth>(AUTH);
     const ctx = await auth.$context;
     // Better Auth prüft die Origin gegen BETTER_AUTH_URL (Schutz vor CSRF).
@@ -56,6 +57,7 @@ describe('Login mit E-Mail und Passwort (e2e)', () => {
     // Session und Account werden per onDelete: Cascade mitgelöscht.
     await prisma.user.deleteMany({ where: { id: userId } });
     await prisma.tenant.deleteMany({ where: { id: tenantId } });
+    await prisma.$disconnect();
     await app.close();
   });
 

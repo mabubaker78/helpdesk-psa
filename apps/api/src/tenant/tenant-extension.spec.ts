@@ -22,11 +22,17 @@ describe('Prisma-Erweiterung tenantExtension', () => {
     });
   });
 
-  it('lehnt Raw-SQL über den Tenant-Client ab', async () => {
-    await runWithTenantContext(async () => {
-      setTenantContext(T, 'user-1');
-      await expect(client.$queryRaw`SELECT 1`).rejects.toBeInstanceOf(TenantContextError);
-    });
+  describe('Raw-SQL wird blockiert – auch MIT gesetztem Tenant', () => {
+    const imKontext = (fn: () => Promise<unknown>) =>
+      runWithTenantContext(async () => {
+        setTenantContext(T, 'user-1');
+        await expect(fn()).rejects.toBeInstanceOf(TenantContextError);
+      });
+
+    it('$queryRaw', () => imKontext(() => client.$queryRaw`SELECT * FROM "User"`));
+    it('$executeRaw', () => imKontext(() => client.$executeRaw`DELETE FROM "User"`));
+    it('$queryRawUnsafe', () => imKontext(() => client.$queryRawUnsafe('SELECT * FROM "User"')));
+    it('$executeRawUnsafe', () => imKontext(() => client.$executeRawUnsafe('DELETE FROM "User"')));
   });
 });
 
