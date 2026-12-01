@@ -37,13 +37,16 @@ describe('Better-Auth-Konfiguration', () => {
   /** Legt einen Nutzer mit Passwort an – so wie später das Seed-Skript. */
   async function createUser(email: string, role: string, tenantId: string) {
     const ctx = await auth.$context;
-    const user = await ctx.internalAdapter.createUser({
-      email,
-      name: 'Test',
-      emailVerified: true,
-      role,
-      tenantId,
-    });
+    const user = await ctx.internalAdapter.createUser(
+      {
+        email,
+        name: 'Test',
+        emailVerified: true,
+        role,
+        tenantId,
+      },
+      { method: 'admin' },
+    );
     await ctx.internalAdapter.linkAccount({
       userId: user.id,
       providerId: 'credential',
