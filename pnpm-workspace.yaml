@@ -3,3 +3,5 @@ packages:
   - "packages/*"
 allowBuilds:
   '@parcel/watcher': false
+  prisma: true
+  '@prisma/engines': true
