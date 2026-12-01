@@ -3,3 +3,5 @@ dist
 .env
 # Prisma Client (wird mit prisma generate erzeugt)
 apps/api/src/generated
+# TypeScript-Build-Cache
+*.tsbuildinfo
