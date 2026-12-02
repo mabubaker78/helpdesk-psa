@@ -1,0 +1,201 @@
+import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
+import { TENANT_MODELS } from './../src/tenant/tenant-extension';
+import { createSystemPrisma } from './system-prisma';
+
+/**
+ * Schicht 3: Row Level Security direkt in PostgreSQL – ohne App und ohne
+ * Prisma-Erweiterung. Geprüft wird, was die DB-Rollen selbst dürfen.
+ */
+describe('Row Level Security (DB)', () => {
+  const run = randomUUID().slice(0, 8);
+  const prisma = createSystemPrisma(); // lädt auch die .env
+  let app: Client; // Verbindung als helpdesk_app
+  let tenantA: string;
+  let tenantB: string;
+  let userA: string;
+  let userB: string;
+
+  /** Führt `fn` in einer Transaktion mit gesetztem Tenant aus und rollt zurück. */
+  async function asTenant<T>(tenantId: string | null, fn: () => Promise<T>): Promise<T> {
+    await app.query('BEGIN');
+    try {
+      if (tenantId) {
+        await app.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      }
+      return await fn();
+    } finally {
+      await app.query('ROLLBACK');
+    }
+  }
+
+  beforeAll(async () => {
+    const appUrl = process.env.APP_DATABASE_URL;
+    if (!appUrl) throw new Error('APP_DATABASE_URL fehlt in der .env');
+    app = new Client({ connectionString: appUrl });
+    await app.connect();
+
+    // Testdaten über den Owner-Zugang (umgeht RLS).
+    const create = async (name: string) => {
+      const tenant = await prisma.tenant.create({
+        data: { name: `RLS ${name}`, slug: `rls-${name.toLowerCase()}-${run}` },
+      });
+      const user = await prisma.user.create({
+        data: { name, email: `rls-${name.toLowerCase()}-${run}@example.com`, tenantId: tenant.id },
+      });
+      return { tenantId: tenant.id, userId: user.id };
+    };
+    ({ tenantId: tenantA, userId: userA } = await create('A'));
+    ({ tenantId: tenantB, userId: userB } = await create('B'));
+  });
+
+  afterAll(async () => {
+    await app.end();
+    await prisma.user.deleteMany({ where: { tenantId: { in: [tenantA, tenantB] } } });
+    await prisma.tenant.deleteMany({ where: { id: { in: [tenantA, tenantB] } } });
+    await prisma.$disconnect();
+  });
+
+  describe('App-Rolle mit gesetztem Tenant A', () => {
+    it('SELECT auf "User" liefert keine Zeile von Firma B (Akzeptanzkriterium)', async () => {
+      const rows = await asTenant(tenantA, async () =>
+        (await app.query<{ id: string; tenantId: string }>('SELECT id, "tenantId" FROM "User"'))
+          .rows,
+      );
+      expect(rows.map((r) => r.id)).toContain(userA);
+      expect(rows.map((r) => r.id)).not.toContain(userB);
+      expect(rows.every((r) => r.tenantId === tenantA)).toBe(true);
+    });
+
+    it('auch ein ausdrücklicher Filter auf B liefert nichts', async () => {
+      const { rowCount } = await asTenant(tenantA, () =>
+        app.query('SELECT 1 FROM "User" WHERE "tenantId" = $1', [tenantB]),
+      );
+      expect(rowCount).toBe(0);
+    });
+
+    it('"Tenant" zeigt nur den eigenen Tenant', async () => {
+      const rows = await asTenant(tenantA, async () =>
+        (await app.query<{ id: string }>('SELECT id FROM "Tenant"')).rows,
+      );
+      expect(rows).toEqual([{ id: tenantA }]);
+    });
+
+    it('Nutzer für Firma B anlegen wird abgelehnt', async () => {
+      await expect(
+        asTenant(tenantA, () =>
+          app.query(
+            `INSERT INTO "User" (id, name, email, "tenantId", "updatedAt")
+             VALUES ($1, 'X', $2, $3, now())`,
+            [randomUUID(), `rls-x-${run}@example.com`, tenantB],
+          ),
+        ),
+      ).rejects.toMatchObject({ code: '42501' }); // new row violates row-level security policy
+    });
+
+    it('Nutzer von B ändern oder löschen trifft 0 Zeilen', async () => {
+      const update = await asTenant(tenantA, () =>
+        app.query(`UPDATE "User" SET name = 'gehackt' WHERE id = $1`, [userB]),
+      );
+      const remove = await asTenant(tenantA, () =>
+        app.query('DELETE FROM "User" WHERE id = $1', [userB]),
+      );
+      expect(update.rowCount).toBe(0);
+      expect(remove.rowCount).toBe(0);
+      const stored = await prisma.user.findUniqueOrThrow({ where: { id: userB } });
+      expect(stored.name).toBe('B');
+    });
+
+    it('eigenen Nutzer nach B verschieben wird abgelehnt', async () => {
+      await expect(
+        asTenant(tenantA, () =>
+          app.query('UPDATE "User" SET "tenantId" = $1 WHERE id = $2', [tenantB, userA]),
+        ),
+      ).rejects.toMatchObject({ code: '42501' });
+    });
+  });
+
+  describe('fail closed', () => {
+    it('ohne gesetzten Tenant sieht die App-Rolle keine Nutzer und keine Tenants', async () => {
+      const users = await asTenant(null, () => app.query('SELECT 1 FROM "User"'));
+      const tenants = await asTenant(null, () => app.query('SELECT 1 FROM "Tenant"'));
+      expect(users.rowCount).toBe(0);
+      expect(tenants.rowCount).toBe(0);
+    });
+
+    it('set_config(..., true) gilt nur in der Transaktion – im Pool bleibt nichts hängen', async () => {
+      await asTenant(tenantA, () => Promise.resolve());
+      const { rows } = await app.query<{ value: string | null }>(
+        "SELECT current_setting('app.tenant_id', true) AS value",
+      );
+      expect(rows[0].value ?? '').toBe('');
+      expect((await app.query('SELECT 1 FROM "User"')).rowCount).toBe(0);
+    });
+  });
+
+  describe('Rollen und Rechte', () => {
+    it.each(['helpdesk_app', 'helpdesk_auth'])(
+      '%s: kein Superuser, kein BYPASSRLS, Eigentümer von nichts',
+      async (role) => {
+        const attrs = await prisma.$queryRaw<{ rolsuper: boolean; rolbypassrls: boolean }[]>`
+          SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = ${role}`;
+        expect(attrs).toEqual([{ rolsuper: false, rolbypassrls: false }]);
+
+        const owned = await prisma.$queryRaw<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM pg_class c
+          JOIN pg_namespace ns ON ns.oid = c.relnamespace
+          WHERE ns.nspname = 'public' AND pg_get_userbyid(c.relowner) = ${role}`;
+        expect(owned[0].n).toBe(0);
+      },
+    );
+
+    it.each(['Session', 'Account', 'Verification', 'RateLimit', '_prisma_migrations'])(
+      'App-Rolle hat keine Rechte auf %s',
+      async (table) => {
+        const [row] = await prisma.$queryRaw<{ any: boolean }[]>`
+          SELECT has_table_privilege('helpdesk_app', ${`"${table}"`}, 'SELECT,INSERT,UPDATE,DELETE') AS any`;
+        expect(row.any).toBe(false);
+      },
+    );
+
+    it('Auth-Rolle hat keine Rechte auf "Tenant" (und damit auf keine Fachtabelle)', async () => {
+      const [row] = await prisma.$queryRaw<{ any: boolean }[]>`
+        SELECT has_table_privilege('helpdesk_auth', '"Tenant"', 'SELECT,INSERT,UPDATE,DELETE') AS any`;
+      expect(row.any).toBe(false);
+    });
+  });
+
+  /**
+   * Wächter: Wer eine neue Tabelle mit tenantId anlegt, muss RLS + FORCE +
+   * Policy einrichten UND das Modell in TENANT_MODELS eintragen.
+   */
+  describe('Wächter für neue Mandanten-Tabellen', () => {
+    it('jede Tabelle mit tenantId und jedes Modell in TENANT_MODELS ist durch RLS geschützt', async () => {
+      const withTenantColumn = await prisma.$queryRaw<{ table: string }[]>`
+        SELECT table_name AS table FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = 'tenantId'`;
+      const tables = new Set([
+        ...withTenantColumn.map((r) => r.table),
+        ...Object.keys(TENANT_MODELS),
+      ]);
+
+      for (const table of tables) {
+        expect({ table, inTenantModels: table in TENANT_MODELS }).toEqual({
+          table,
+          inTenantModels: true,
+        });
+
+        const [rls] = await prisma.$queryRaw<{ enabled: boolean; forced: boolean }[]>`
+          SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced
+          FROM pg_class WHERE oid = ${`public."${table}"`}::regclass`;
+        expect({ table, ...rls }).toEqual({ table, enabled: true, forced: true });
+
+        const [policy] = await prisma.$queryRaw<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM pg_policies
+          WHERE schemaname = 'public' AND tablename = ${table}
+            AND 'helpdesk_app' = ANY(roles)`;
+        expect({ table, policies: policy.n }).toEqual({ table, policies: 1 });
+      }
+    });
+  });
+});
