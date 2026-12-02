@@ -81,37 +81,22 @@ describe('Row Level Security (DB)', () => {
       expect(rows).toEqual([{ id: tenantA }]);
     });
 
-    it('Nutzer für Firma B anlegen wird abgelehnt', async () => {
-      await expect(
-        asTenant(tenantA, () =>
-          app.query(
-            `INSERT INTO "User" (id, name, email, "tenantId", "updatedAt")
-             VALUES ($1, 'X', $2, $3, now())`,
-            [randomUUID(), `rls-x-${run}@example.com`, tenantB],
-          ),
-        ),
-      ).rejects.toMatchObject({ code: '42501' }); // new row violates row-level security policy
-    });
-
-    it('Nutzer von B ändern oder löschen trifft 0 Zeilen', async () => {
-      const update = await asTenant(tenantA, () =>
-        app.query(`UPDATE "User" SET name = 'gehackt' WHERE id = $1`, [userB]),
-      );
-      const remove = await asTenant(tenantA, () =>
-        app.query('DELETE FROM "User" WHERE id = $1', [userB]),
-      );
-      expect(update.rowCount).toBe(0);
-      expect(remove.rowCount).toBe(0);
-      const stored = await prisma.user.findUniqueOrThrow({ where: { id: userB } });
-      expect(stored.name).toBe('B');
-    });
-
-    it('eigenen Nutzer nach B verschieben wird abgelehnt', async () => {
-      await expect(
-        asTenant(tenantA, () =>
-          app.query('UPDATE "User" SET "tenantId" = $1 WHERE id = $2', [tenantB, userA]),
-        ),
-      ).rejects.toMatchObject({ code: '42501' });
+    // S1.0: Die App-Rolle darf nur lesen – auch im eigenen Tenant wird jeder
+    // Schreibversuch abgelehnt. Policy-Tests für Schreibzugriffe kommen mit S1.3.
+    it.each([
+      [
+        'INSERT (eigener Tenant)',
+        `INSERT INTO "User" (id, name, email, "tenantId", "updatedAt") VALUES ($1, 'X', $2, $3, now())`,
+        () => [randomUUID(), `rls-x-${run}@example.com`, tenantA],
+      ],
+      ['UPDATE (eigener Nutzer)', `UPDATE "User" SET name = 'gehackt' WHERE id = $1`, () => [userA]],
+      ['UPDATE (Nutzer nach B verschieben)', `UPDATE "User" SET "tenantId" = $1 WHERE id = $2`, () => [tenantB, userA]],
+      ['DELETE (eigener Nutzer)', 'DELETE FROM "User" WHERE id = $1', () => [userA]],
+      ['DELETE (Nutzer von B)', 'DELETE FROM "User" WHERE id = $1', () => [userB]],
+    ])('%s wird abgelehnt', async (_name, sql, params) => {
+      await expect(asTenant(tenantA, () => app.query(sql, params()))).rejects.toMatchObject({
+        code: '42501', // permission denied
+      });
     });
   });
 
@@ -121,6 +106,17 @@ describe('Row Level Security (DB)', () => {
       const tenants = await asTenant(null, () => app.query('SELECT 1 FROM "Tenant"'));
       expect(users.rowCount).toBe(0);
       expect(tenants.rowCount).toBe(0);
+    });
+
+    it('leerer Tenant-Wert liefert keine Zeilen und keinen Fehler', async () => {
+      const result = await asTenant(null, async () => {
+        await app.query("SELECT set_config('app.tenant_id', '', true)");
+        return {
+          users: (await app.query('SELECT 1 FROM "User"')).rowCount,
+          tenants: (await app.query('SELECT 1 FROM "Tenant"')).rowCount,
+        };
+      });
+      expect(result).toEqual({ users: 0, tenants: 0 });
     });
 
     it('set_config(..., true) gilt nur in der Transaktion – im Pool bleibt nichts hängen', async () => {
@@ -148,6 +144,26 @@ describe('Row Level Security (DB)', () => {
         expect(owned[0].n).toBe(0);
       },
     );
+
+    /** Liefert die Rechte einer Rolle auf eine Tabelle, z. B. ['SELECT']. */
+    async function privileges(role: string, table: string): Promise<string[]> {
+      const rows = await prisma.$queryRaw<{ p: string }[]>`
+        SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p
+        WHERE has_table_privilege(${role}, ${`"${table}"`}, p)`;
+      return rows.map((r) => r.p);
+    }
+
+    it.each([
+      ['helpdesk_app', 'User', ['SELECT']],
+      ['helpdesk_app', 'Tenant', ['SELECT']],
+      ['helpdesk_auth', 'User', ['SELECT', 'INSERT', 'UPDATE']], // kein DELETE
+      ['helpdesk_auth', 'Account', ['SELECT', 'INSERT', 'UPDATE']], // kein DELETE
+      ['helpdesk_auth', 'Session', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
+      ['helpdesk_auth', 'Verification', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
+      ['helpdesk_auth', 'RateLimit', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
+    ])('%s hat auf %s genau %j', async (role, table, expected) => {
+      expect(await privileges(role, table)).toEqual(expected);
+    });
 
     it.each(['Session', 'Account', 'Verification', 'RateLimit', '_prisma_migrations'])(
       'App-Rolle hat keine Rechte auf %s',

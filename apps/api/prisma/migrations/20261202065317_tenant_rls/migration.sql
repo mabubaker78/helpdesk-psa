@@ -24,11 +24,14 @@ GRANT USAGE ON SCHEMA public TO helpdesk_app, helpdesk_auth;
 
 -- 2. Rechte gezielt pro Tabelle (keine DEFAULT PRIVILEGES: neue Tabellen sind
 --    für die App-Rollen erst erreichbar, wenn sie hier bewusst freigegeben werden).
-GRANT SELECT, INSERT, UPDATE, DELETE ON "User" TO helpdesk_app;
-GRANT SELECT ON "Tenant" TO helpdesk_app;
+-- App: in S1.0 nur lesen. Schreibrechte auf "User" erst, wenn eine Story sie braucht (S1.3).
+GRANT SELECT ON "User", "Tenant" TO helpdesk_app;
 
+-- Auth: kein DELETE auf "User"/"Account" – Better Auth löscht dort bei uns nichts
+-- (delete-user ist aus, unlink-account scheitert am letzten Konto, keine Plugins).
+GRANT SELECT, INSERT, UPDATE ON "User", "Account" TO helpdesk_auth;
 GRANT SELECT, INSERT, UPDATE, DELETE
-  ON "User", "Session", "Account", "Verification", "RateLimit"
+  ON "Session", "Verification", "RateLimit"
   TO helpdesk_auth;
 
 -- 3. RLS einschalten. FORCE: gilt auch für den Tabellen-Eigentümer, falls er
@@ -39,8 +42,10 @@ ALTER TABLE "Tenant" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "Tenant" FORCE ROW LEVEL SECURITY;
 
 -- 4. Policies. current_setting(..., true) liefert ohne gesetzten Tenant NULL
---    bzw. '' → keine Zeile passt (fail closed). Gesetzt wird app.tenant_id
---    transaktionslokal per set_config(..., true) durch die Tenant-Erweiterung.
+--    bzw. '' → keine Zeile passt (fail closed), kein Fehler. Gesetzt wird
+--    app.tenant_id transaktionslokal per set_config(..., true) durch die
+--    Tenant-Erweiterung. WITH CHECK auf "User" greift erst, wenn die App
+--    Schreibrechte bekommt – ist dann aber schon richtig.
 CREATE POLICY tenant_isolation ON "User"
   TO helpdesk_app
   USING ("tenantId" = current_setting('app.tenant_id', true))
