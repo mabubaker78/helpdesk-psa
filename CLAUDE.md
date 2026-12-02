@@ -119,7 +119,7 @@ Regeln für den Tenant-Client:
 2. In der Migration `GRANT` nur die nötigen Rechte an `helpdesk_app`. Es gibt keine Default Privileges.
 3. `ALTER TABLE … ENABLE ROW LEVEL SECURITY` und `… FORCE ROW LEVEL SECURITY`.
 4. `CREATE POLICY tenant_isolation ON … TO helpdesk_app USING ("tenantId" = current_setting('app.tenant_id', true))`, bei Schreibrechten zusätzlich `WITH CHECK (…)`.
-5. Den Wächter-Test in `test/rls.e2e-spec.ts` laufen lassen. Er schlägt fehl, wenn einer der Punkte 1, 3 oder 4 fehlt. Die Rechte aus Punkt 2 prüft der Rechte-Test dort, er muss für die neue Tabelle ergänzt werden.
+5. Den Wächter-Test in `test/rls.e2e-spec.ts` laufen lassen. Er schlägt fehl, wenn einer der Punkte 1, 3 oder 4 fehlt. Die Rechte aus Punkt 2 prüft der Allowlist-Test dort: Jedes GRANT an `helpdesk_app` oder `helpdesk_auth` muss in `ALLOWED` stehen, sonst schlägt er fehl. Das gilt für alle Tabellen, Views und Sequenzen in `public`.
 
 Braucht Better Auth eine neue Tabelle, bekommt `helpdesk_auth` die Rechte. DELETE gibt es nur, wenn Better Auth es dort wirklich braucht.
 

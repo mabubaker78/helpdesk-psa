@@ -145,40 +145,60 @@ describe('Row Level Security (DB)', () => {
       },
     );
 
-    /** Liefert die Rechte einer Rolle auf eine Tabelle, z. B. ['SELECT']. */
-    async function privileges(role: string, table: string): Promise<string[]> {
-      const rows = await prisma.$queryRaw<{ p: string }[]>`
-        SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p
-        WHERE has_table_privilege(${role}, ${`"${table}"`}, p)`;
-      return rows.map((r) => r.p);
-    }
+    /**
+     * Allowlist: die EINZIGEN Rechte, die die App-Rollen haben dürfen.
+     * Alles, was hier fehlt – jede andere Tabelle, View, Sequenz im Schema
+     * public, auch künftige –, muss für beide Rollen ohne Rechte sein.
+     * Wer in einer Migration ein GRANT ergänzt, muss es hier bewusst eintragen.
+     */
+    const ALLOWED: Record<string, Record<string, string[]>> = {
+      helpdesk_app: {
+        User: ['SELECT'], // S1.0: nur lesen
+        Tenant: ['SELECT'],
+      },
+      helpdesk_auth: {
+        User: ['SELECT', 'INSERT', 'UPDATE'], // kein DELETE
+        Account: ['SELECT', 'INSERT', 'UPDATE'], // kein DELETE
+        Session: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        Verification: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        RateLimit: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+      },
+    };
 
-    it.each([
-      ['helpdesk_app', 'User', ['SELECT']],
-      ['helpdesk_app', 'Tenant', ['SELECT']],
-      ['helpdesk_auth', 'User', ['SELECT', 'INSERT', 'UPDATE']], // kein DELETE
-      ['helpdesk_auth', 'Account', ['SELECT', 'INSERT', 'UPDATE']], // kein DELETE
-      ['helpdesk_auth', 'Session', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
-      ['helpdesk_auth', 'Verification', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
-      ['helpdesk_auth', 'RateLimit', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']],
-    ])('%s hat auf %s genau %j', async (role, table, expected) => {
-      expect(await privileges(role, table)).toEqual(expected);
-    });
+    it.each(Object.keys(ALLOWED))(
+      '%s hat auf ALLEN Objekten in public genau die Rechte aus der Allowlist',
+      async (role) => {
+        // Tabellen, partitionierte Tabellen, Views, Materialized Views, Foreign Tables
+        // und Sequenzen. Spaltenrechte (GRANT SELECT (spalte)) zählen als "COLUMN".
+        const rows = await prisma.$queryRaw<{ name: string; privileges: string[] }[]>`
+          SELECT c.relname AS name,
+                 CASE WHEN c.relkind = 'S' THEN
+                   ARRAY(SELECT p FROM unnest(ARRAY['USAGE','SELECT','UPDATE']) AS p
+                         WHERE has_sequence_privilege(${role}, c.oid, p))
+                 ELSE
+                   ARRAY(SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p
+                         WHERE has_table_privilege(${role}, c.oid, p))
+                   || CASE WHEN NOT has_table_privilege(${role}, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                                AND has_any_column_privilege(${role}, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+                           THEN ARRAY['COLUMN'] ELSE ARRAY[]::text[] END
+                 END AS privileges
+          FROM pg_class c
+          JOIN pg_namespace ns ON ns.oid = c.relnamespace
+          WHERE ns.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          ORDER BY c.relname`;
 
-    it.each(['Session', 'Account', 'Verification', 'RateLimit', '_prisma_migrations'])(
-      'App-Rolle hat keine Rechte auf %s',
-      async (table) => {
-        const [row] = await prisma.$queryRaw<{ any: boolean }[]>`
-          SELECT has_table_privilege('helpdesk_app', ${`"${table}"`}, 'SELECT,INSERT,UPDATE,DELETE') AS any`;
-        expect(row.any).toBe(false);
+        // Plausibilität: Die Abfrage sieht wirklich alle Tabellen.
+        expect(rows.map((r) => r.name)).toEqual(
+          expect.arrayContaining(['User', 'Tenant', 'Session', 'Account', '_prisma_migrations']),
+        );
+
+        const actual = Object.fromEntries(rows.map((r) => [r.name, r.privileges]));
+        const expected = Object.fromEntries(
+          rows.map((r) => [r.name, ALLOWED[role][r.name] ?? []]),
+        );
+        expect(actual).toEqual(expected);
       },
     );
-
-    it('Auth-Rolle hat keine Rechte auf "Tenant" (und damit auf keine Fachtabelle)', async () => {
-      const [row] = await prisma.$queryRaw<{ any: boolean }[]>`
-        SELECT has_table_privilege('helpdesk_auth', '"Tenant"', 'SELECT,INSERT,UPDATE,DELETE') AS any`;
-      expect(row.any).toBe(false);
-    });
   });
 
   /**

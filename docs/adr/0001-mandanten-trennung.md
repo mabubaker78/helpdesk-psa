@@ -64,7 +64,7 @@ Der ungefilterte `AuthPrismaService` liegt in `src/auth/`, wird nur im `AuthModu
 ### Absicherung durch Tests
 
 - Unit-Tests: Kontext, Erweiterung (unter anderem dass eine Abfrage ohne Tenant wirft und Raw-SQL blockiert ist), Guard, Kapselung.
-- `test/rls.e2e-spec.ts`: RLS direkt in PostgreSQL, die genauen Rechte jeder Rolle und ein **Wächter-Test**. Jede Tabelle mit `tenantId` muss in `TENANT_MODELS` stehen und RLS, FORCE und eine Policy haben.
+- `test/rls.e2e-spec.ts`: RLS direkt in PostgreSQL, ein **Allowlist-Test** und ein **Wächter-Test**. Der Allowlist-Test prüft für alle Tabellen, Views und Sequenzen in `public`, dass `helpdesk_app` und `helpdesk_auth` genau die erlaubten Rechte haben, auch Spaltenrechte. Jede Tabelle mit `tenantId` muss in `TENANT_MODELS` stehen und RLS, FORCE und eine Policy haben.
 - `test/tenant-prisma.e2e-spec.ts`: der echte Tenant-Client über die App-Rolle, auch mit parallelen Anfragen.
 - `test/tenant-isolation.e2e-spec.ts`: Über HTTP sieht Admin A nur Firma A, Admin B nur Firma B.
 - Gegenproben: Schaltet man RLS ab, entfernt `set_config` oder exportiert den `AuthPrismaService`, schlagen die passenden Tests fehl.
