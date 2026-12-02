@@ -22,7 +22,8 @@ export class AuthPrismaService
   constructor(config: ConfigService) {
     super({
       adapter: new PrismaPg({
-        connectionString: config.getOrThrow<string>('DATABASE_URL'),
+        // Rolle helpdesk_auth: nur Auth-Tabellen, keine Fachtabellen.
+        connectionString: config.getOrThrow<string>('AUTH_DATABASE_URL'),
       }),
     });
   }

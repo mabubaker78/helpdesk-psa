@@ -13,7 +13,8 @@ import { createTenantPrismaClient, TENANT_PRISMA, type TenantPrismaClient } from
       provide: TENANT_PRISMA,
       inject: [ConfigService],
       useFactory: async (config: ConfigService): Promise<TenantPrismaClient> => {
-        const client = createTenantPrismaClient(config.getOrThrow<string>('DATABASE_URL'));
+        // Rolle helpdesk_app: kein Superuser, RLS greift (Migration tenant_rls).
+        const client = createTenantPrismaClient(config.getOrThrow<string>('APP_DATABASE_URL'));
         // Früh verbinden: Fehler in der Konfiguration fallen beim Start auf.
         await client.$connect();
         return client;

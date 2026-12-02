@@ -148,12 +148,34 @@ export function scopeArgs(
  * Die Erweiterung: auf oberster Ebene, damit sie für alle Modelle UND für
  * Raw-SQL greift (dort ist model undefined → wird abgelehnt).
  */
-export const tenantExtension = Prisma.defineExtension({
-  name: 'tenant-isolation',
-  query: {
-    $allOperations({ model, operation, args, query }) {
-      const tenantId = requireTenantId();
-      return query(scopeArgs(model, operation, args, tenantId) as typeof args);
+/**
+ * Jede Abfrage läuft als kleine Batch-Transaktion auf EINER Verbindung:
+ *   1. set_config('app.tenant_id', <tenant>, true)  – gilt nur in dieser Transaktion
+ *   2. die gefilterte Abfrage                       – RLS in PostgreSQL sieht den Tenant
+ * So greifen Schicht 2 (Filter hier) und Schicht 3 (RLS) bei jeder Abfrage.
+ *
+ * `client` ist der Basis-Client OHNE diese Erweiterung: Sein $executeRaw wird
+ * nicht blockiert. Über den erweiterten Client bleibt Raw-SQL verboten.
+ * Die tenantId geht als Parameter an die DB, nicht als SQL-Text.
+ *
+ * Grenze: Interaktive Transaktionen ($transaction(async tx => …)) und Batches
+ * über den Tenant-Client sind nicht vorgesehen – jede Abfrage ist ihre eigene
+ * Transaktion (siehe docs/adr/0001-mandanten-trennung.md).
+ */
+export const tenantExtension = Prisma.defineExtension((client) =>
+  client.$extends({
+    name: 'tenant-isolation',
+    query: {
+      async $allOperations({ model, operation, args, query }) {
+        // Erst prüfen und filtern (wirft ohne Tenant), dann erst zur DB.
+        const tenantId = requireTenantId();
+        const scoped = scopeArgs(model, operation, args, tenantId) as typeof args;
+        const [, result] = await client.$transaction([
+          client.$executeRaw`SELECT set_config('app.tenant_id', ${tenantId}, TRUE)`,
+          query(scoped),
+        ]);
+        return result;
+      },
     },
-  },
-});
+  }),
+);

@@ -2,9 +2,9 @@ import { ConfigService } from '@nestjs/config';
 import { AuthPrismaService } from './auth-prisma.service';
 
 describe('AuthPrismaService', () => {
-  it('erstellt den Client mit DATABASE_URL, ohne sofort zu verbinden', () => {
+  it('erstellt den Client mit AUTH_DATABASE_URL, ohne sofort zu verbinden', () => {
     const config = new ConfigService({
-      DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
+      AUTH_DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
     });
 
     const service = new AuthPrismaService(config);
@@ -14,9 +14,11 @@ describe('AuthPrismaService', () => {
     expect(typeof service.$disconnect).toBe('function');
   });
 
-  it('wirft einen Fehler, wenn DATABASE_URL fehlt', () => {
-    const config = new ConfigService({});
+  it('nutzt nicht den Owner-Zugang: ohne AUTH_DATABASE_URL gibt es einen Fehler', () => {
+    const config = new ConfigService({
+      DATABASE_URL: 'postgresql://owner:pass@localhost:5432/db',
+    });
 
-    expect(() => new AuthPrismaService(config)).toThrow(/DATABASE_URL/);
+    expect(() => new AuthPrismaService(config)).toThrow(/AUTH_DATABASE_URL/);
   });
 });

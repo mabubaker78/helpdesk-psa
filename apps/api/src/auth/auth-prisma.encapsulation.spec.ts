@@ -16,7 +16,7 @@ describe('Kapselung von AuthPrismaService', () => {
     ignoreEnvFile: true,
     load: [
       () => ({
-        DATABASE_URL: 'postgresql://nobody@127.0.0.1:1/none',
+        AUTH_DATABASE_URL: 'postgresql://nobody@127.0.0.1:1/none',
         BETTER_AUTH_SECRET: 'test-secret-mit-mindestens-32-zeichen-lang',
         BETTER_AUTH_URL: 'http://localhost:5173',
       }),
