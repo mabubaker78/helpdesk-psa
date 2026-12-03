@@ -114,6 +114,21 @@ describe('scopeArgs', () => {
         ),
       ).toThrow(TenantContextError);
     });
+
+    it.each([
+      ['supervisor', { supervisor: { connect: { id: 'u2' } } }],
+      ['reports', { reports: { connect: [{ id: 'u3' }] } }],
+    ])('Beziehung %s schreiben ist ein Fehler', (_name, data) => {
+      expect(() => scopeArgs('User', 'update', { where: { id: 'u1' }, data }, T)).toThrow(
+        TenantContextError,
+      );
+    });
+
+    it('supervisorId als Feld ist erlaubt', () => {
+      expect(
+        scopeArgs('User', 'update', { where: { id: 'u1' }, data: { supervisorId: 'u2' } }, T),
+      ).toEqual({ where: { id: 'u1', tenantId: T }, data: { supervisorId: 'u2' } });
+    });
   });
 
   describe('Anlegen: tenantId wird gesetzt', () => {

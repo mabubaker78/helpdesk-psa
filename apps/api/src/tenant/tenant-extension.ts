@@ -29,7 +29,9 @@ interface TenantModelRule {
  * sind bewusst nicht erreichbar.
  */
 export const TENANT_MODELS: Readonly<Record<string, TenantModelRule>> = {
-  User: { field: 'tenantId', protectedRelations: ['tenant'] },
+  // Vorgesetzten nur über das Feld supervisorId setzen, nie über die
+  // Beziehungen (connect würde z. B. auch tenantId mitschreiben).
+  User: { field: 'tenantId', protectedRelations: ['tenant', 'supervisor', 'reports'] },
   // Tenants legt/ändert nur Server-Code mit dem System-Client an. Sonst
   // könnte z. B. tenant.update({ data: { users: { connect } } }) fremde
   // Nutzer in den eigenen Tenant ziehen.
