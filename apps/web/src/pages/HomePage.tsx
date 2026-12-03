@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Button } from '@/components/ui/button'
 import { fetchMe, type Me } from '@/lib/api'
-import { authClient } from '@/lib/auth-client'
+import { ROLE_LABELS } from '@/lib/roles'
 
 export function HomePage() {
   const [me, setMe] = useState<Me | null>(null)
@@ -20,23 +19,16 @@ export function HomePage() {
     return () => controller.abort()
   }, [])
 
-  // POST /api/auth/sign-out – löscht Session und Cookie;
-  // useSession() in App.tsx zeigt danach wieder die Login-Seite.
-  const logout = () => authClient.signOut()
-
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-4 p-4">
+    <section className="flex flex-col gap-2 py-8">
       {me && (
         <p className="text-lg">
-          Angemeldet als <strong>{me.email}</strong> ({me.tenant.name})
+          Angemeldet als <strong>{me.email}</strong> ({ROLE_LABELS[me.role]},{' '}
+          {me.tenant.name})
         </p>
       )}
       {error && <p className="text-sm text-destructive">{error}</p>}
       {!me && !error && <p className="text-muted-foreground">Lade …</p>}
-
-      <Button variant="outline" onClick={logout}>
-        Abmelden
-      </Button>
-    </main>
+    </section>
   )
 }
