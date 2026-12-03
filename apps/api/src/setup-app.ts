@@ -2,6 +2,8 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Auth } from './auth/auth';
 import { AUTH } from './auth/auth.constants';
 import { betterAuthMiddleware } from './auth/better-auth.middleware';
+import type { NextFunction, Request, Response } from 'express';
+import { runWithTenantContext } from './tenant/tenant-context';
 
 /**
  * Gemeinsame Einrichtung für main.ts und die e2e-Tests.
@@ -11,6 +13,12 @@ export function configureApp(app: NestExpressApplication): void {
   // req.ip: X-Forwarded-For nur auswerten, wenn die Anfrage von einem Proxy
   // auf demselben Rechner kommt (lokal Vite, später Nginx).
   app.set('trust proxy', 'loopback');
+
+  // 0. Jede Anfrage bekommt einen eigenen, leeren Tenant-Kontext.
+  //    Der AuthGuard füllt ihn später aus der Session (siehe tenant-context.ts).
+  app.use((_req: Request, _res: Response, next: NextFunction) =>
+    runWithTenantContext(next),
+  );
 
   // 1. Better Auth zuerst – es liest den Body selbst.
   app.use(betterAuthMiddleware(app.get<Auth>(AUTH)));
