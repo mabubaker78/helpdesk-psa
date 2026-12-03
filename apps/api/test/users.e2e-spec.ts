@@ -103,6 +103,14 @@ describe('Mitarbeiter /api/users (e2e)', () => {
   });
 
   afterAll(async () => {
+    // Reset-Tokens hängen nicht per Fremdschlüssel am Nutzer (value = userId).
+    const ids = (
+      await prisma.user.findMany({
+        where: { tenantId: { in: tenantIds } },
+        select: { id: true },
+      })
+    ).map((u) => u.id);
+    await prisma.verification.deleteMany({ where: { value: { in: ids } } });
     // Session und Account werden per onDelete: Cascade mitgelöscht.
     await prisma.user.deleteMany({ where: { tenantId: { in: tenantIds } } });
     await prisma.tenant.deleteMany({ where: { id: { in: tenantIds } } });
@@ -300,6 +308,230 @@ describe('Mitarbeiter /api/users (e2e)', () => {
         where: { tenantId: users.c1.tenantId, role: 'ADMIN' },
       });
       expect(admins).toBe(1);
+    });
+  });
+  describe('POST /api/users und Einladungslink', () => {
+    let admin: Awaited<ReturnType<typeof loginAs>>;
+    beforeAll(async () => {
+      admin = await loginAs('admin');
+    });
+
+    const newEmail = (name: string) => `neu-${name}-${run}@example.com`;
+    const tokenOf = (link: string) =>
+      new URLSearchParams(new URL(link).hash.slice(1)).get('token')!;
+
+    /** Setzt das Passwort über den Better-Auth-Endpunkt, wie die Frontend-Seite. */
+    const setPassword = (token: string, newPassword: string) =>
+      request(app.getHttpServer())
+        .post('/api/auth/reset-password')
+        .set('origin', origin)
+        .send({ token, newPassword });
+
+    const signIn = (email: string, pw: string) =>
+      request(app.getHttpServer())
+        .post('/api/auth/sign-in/email')
+        .set('origin', origin)
+        .set('x-forwarded-for', `198.51.100.${++ipCounter}`)
+        .send({ email, password: pw });
+
+    it('Admin A legt Mitarbeiter mit Rolle und Vorgesetztem an – nur in Firma A sichtbar (Akzeptanzkriterium)', async () => {
+      const email = newEmail('anlegen');
+      const res = await admin
+        .post('/api/users')
+        .send({
+          name: '  Neu Anlegen ',
+          email,
+          role: 'EMPLOYEE',
+          supervisorId: users.teamlead.id,
+        })
+        .expect(201);
+
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.body.user).toMatchObject({
+        name: 'Neu Anlegen',
+        email,
+        role: 'EMPLOYEE',
+        supervisor: { id: users.teamlead.id, name: 'teamlead' },
+      });
+      expect(res.body.inviteLink).toMatch(
+        /\/passwort-setzen#token=[A-Za-z0-9]+$/,
+      );
+      const hours =
+        (Date.parse(res.body.inviteExpiresAt) - Date.now()) / 3_600_000;
+      expect(hours).toBeGreaterThan(71.9);
+
+      // In der DB: Firma A aus der Session, noch kein Passwort.
+      const created = await prisma.user.findUniqueOrThrow({
+        where: { email },
+        include: { accounts: true },
+      });
+      expect(created).toMatchObject({
+        tenantId: users.admin.tenantId,
+        role: 'EMPLOYEE',
+        supervisorId: users.teamlead.id,
+        accounts: [],
+      });
+
+      const listA = (await admin.get('/api/users').expect(200)).body as {
+        email: string;
+      }[];
+      expect(listA.map((u) => u.email)).toContain(email);
+      const adminB = await loginAs('adminB');
+      const listB = (await adminB.get('/api/users').expect(200)).body as {
+        email: string;
+      }[];
+      expect(listB.map((u) => u.email)).not.toContain(email);
+    });
+
+    it('tenantId im Body: 400, kein Nutzer angelegt', async () => {
+      const email = newEmail('tenant');
+      await admin
+        .post('/api/users')
+        .send({
+          name: 'X',
+          email,
+          role: 'EMPLOYEE',
+          tenantId: users.adminB.tenantId,
+        })
+        .expect(400);
+      expect(await prisma.user.count({ where: { email } })).toBe(0);
+    });
+
+    it('Vorgesetzter aus Firma B: 400, kein Nutzer angelegt (Akzeptanzkriterium)', async () => {
+      const email = newEmail('fremdboss');
+      const res = await admin
+        .post('/api/users')
+        .send({
+          name: 'X',
+          email,
+          role: 'EMPLOYEE',
+          supervisorId: users.adminB.id,
+        })
+        .expect(400);
+      expect(res.body.message).toBe('Vorgesetzter nicht gefunden.');
+      expect(await prisma.user.count({ where: { email } })).toBe(0);
+    });
+
+    it.each([
+      ['eigene Firma', 'employee'],
+      ['andere Firma', 'employeeB'],
+    ])('E-Mail schon vergeben (%s): 409', async (_name, key) => {
+      await admin
+        .post('/api/users')
+        .send({
+          name: 'X',
+          email: users[key].email.toUpperCase(),
+          role: 'EMPLOYEE',
+        })
+        .expect(409);
+    });
+
+    it.each([
+      ['ohne role', { name: 'X', email: 'x@example.com' }],
+      [
+        'leerer Name',
+        { name: '   ', email: 'x@example.com', role: 'EMPLOYEE' },
+      ],
+      [
+        'ungültige E-Mail',
+        { name: 'X', email: 'keine-mail', role: 'EMPLOYEE' },
+      ],
+      [
+        'Passwort im Body',
+        { name: 'X', email: 'x@example.com', role: 'EMPLOYEE', password: 'p' },
+      ],
+    ])('%s: 400', async (_name, body) => {
+      await admin.post('/api/users').send(body).expect(400);
+    });
+
+    it('TEAMLEAD darf nicht anlegen: 403', async () => {
+      const teamlead = await loginAs('teamlead');
+      const email = newEmail('tl');
+      await teamlead
+        .post('/api/users')
+        .send({ name: 'X', email, role: 'EMPLOYEE' })
+        .expect(403);
+      expect(await prisma.user.count({ where: { email } })).toBe(0);
+    });
+
+    it('Link setzt das erste Passwort, ist danach verbraucht; kein neuer Link mehr – Token in keiner Ausgabe', async () => {
+      // Alles mitschneiden, was die App (inkl. Better Auth und Nest-Logger) ausgibt.
+      const output: string[] = [];
+      const capture = (stream: NodeJS.WriteStream) =>
+        jest.spyOn(stream, 'write').mockImplementation((chunk: unknown) => {
+          output.push(String(chunk));
+          return true;
+        });
+      const spies = [
+        capture(process.stdout),
+        capture(process.stderr),
+        ...(['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
+          jest.spyOn(console, m).mockImplementation((...args: unknown[]) => {
+            output.push(args.map(String).join(' '));
+          }),
+        ),
+      ];
+
+      let token = '';
+      const email = newEmail('flow');
+      const pw = `neu-${randomUUID()}`;
+      try {
+        const res = await admin
+          .post('/api/users')
+          .send({ name: 'Flow', email, role: 'EMPLOYEE' })
+          .expect(201);
+        token = tokenOf(res.body.inviteLink);
+
+        await setPassword(token, pw).expect(200);
+        await signIn(email, pw).expect(200);
+
+        // Einmal gültig.
+        await setPassword(token, `${pw}-2`).expect(400);
+        // Hat jetzt ein Passwort: kein neuer Link (sonst Kontoübernahme).
+        await admin
+          .post(`/api/users/${res.body.user.id}/invite-link`)
+          .expect(409);
+      } finally {
+        spies.forEach((spy) => spy.mockRestore());
+      }
+      expect(token.length).toBeGreaterThan(10);
+      expect(output.join('\n')).not.toContain(token);
+    });
+
+    it('neuer Link macht den alten ungültig', async () => {
+      const res = await admin
+        .post('/api/users')
+        .send({ name: 'Neu Link', email: newEmail('relink'), role: 'CUSTOMER' })
+        .expect(201);
+      const alt = tokenOf(res.body.inviteLink);
+
+      const neu = await admin
+        .post(`/api/users/${res.body.user.id}/invite-link`)
+        .expect(200);
+      expect(neu.headers['cache-control']).toBe('no-store');
+      expect(tokenOf(neu.body.inviteLink)).not.toBe(alt);
+
+      await setPassword(alt, `alt-${randomUUID()}`).expect(400);
+      await setPassword(
+        tokenOf(neu.body.inviteLink),
+        `neu-${randomUUID()}`,
+      ).expect(200);
+    });
+
+    it('neuer Link für Nutzer aus Firma B: 404, nichts erzeugt', async () => {
+      const before = await prisma.verification.count();
+      await admin
+        .post(`/api/users/${users.employeeB.id}/invite-link`)
+        .expect(404);
+      expect(await prisma.verification.count()).toBe(before);
+    });
+
+    it('"Passwort vergessen" ist bis S1.5 über HTTP gesperrt: 404', async () => {
+      await request(app.getHttpServer())
+        .post('/api/auth/request-password-reset')
+        .set('origin', origin)
+        .send({ email: users.employee.email })
+        .expect(404);
     });
   });
 });

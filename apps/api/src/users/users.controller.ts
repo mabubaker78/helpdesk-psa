@@ -4,10 +4,14 @@ import {
   Get,
   Param,
   ParseUUIDPipe,
+  Header,
+  HttpCode,
   Patch,
+  Post,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiCreatedResponse,
   ApiConflictResponse,
   ApiCookieAuth,
   ApiForbiddenResponse,
@@ -17,13 +21,19 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import type { UserListItem } from '@helpdesk/shared';
+import type { CreatedUser, Invite, UserListItem } from '@helpdesk/shared';
 import {
   CurrentSession,
   type AuthSession,
 } from '../auth/current-session.decorator';
 import { Roles } from '../auth/roles.decorator';
-import { UpdateUserDto, UserListItemDto } from './users.dto';
+import {
+  CreatedUserDto,
+  CreateUserDto,
+  InviteDto,
+  UpdateUserDto,
+  UserListItemDto,
+} from './users.dto';
 import { UsersService } from './users.service';
 
 @ApiTags('Mitarbeiter')
@@ -43,6 +53,49 @@ export class UsersController {
   @ApiForbiddenResponse({ description: 'Rolle EMPLOYEE oder CUSTOMER' })
   list(): Promise<UserListItem[]> {
     return this.users.list();
+  }
+
+  /**
+   * POST /api/users – Mitarbeiter in der EIGENEN Firma anlegen. Nur ADMIN.
+   * Die Antwort enthält einmalig den Einladungslink: nicht zwischenspeichern.
+   */
+  @Post()
+  @Roles('ADMIN')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary:
+      'Mitarbeiter anlegen, liefert einmalig einen Einladungslink (nur ADMIN)',
+  })
+  @ApiCreatedResponse({ type: CreatedUserDto })
+  @ApiBadRequestResponse({
+    description:
+      'Ungültiger Body (auch unbekannte Felder wie tenantId) oder Vorgesetzter ungültig',
+  })
+  @ApiForbiddenResponse({ description: 'Keine ADMIN-Rolle' })
+  @ApiConflictResponse({ description: 'E-Mail-Adresse bereits vergeben' })
+  create(@Body() dto: CreateUserDto): Promise<CreatedUser> {
+    return this.users.create(dto);
+  }
+
+  /**
+   * POST /api/users/:id/invite-link – neuer Einladungslink, der alte wird
+   * ungültig. Nur ADMIN, nur für Nutzer ohne Passwort.
+   */
+  @Post(':id/invite-link')
+  @Roles('ADMIN')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Einladungslink neu erzeugen, der alte wird ungültig (nur ADMIN)',
+  })
+  @ApiOkResponse({ type: InviteDto })
+  @ApiForbiddenResponse({ description: 'Keine ADMIN-Rolle' })
+  @ApiNotFoundResponse({
+    description: 'Nutzer nicht gefunden (auch: Nutzer anderer Firmen)',
+  })
+  @ApiConflictResponse({ description: 'Nutzer hat bereits ein Passwort' })
+  reissueInvite(@Param('id', new ParseUUIDPipe()) id: string): Promise<Invite> {
+    return this.users.reissueInvite(id);
   }
 
   /** PATCH /api/users/:id – Rolle und Vorgesetzten ändern. Nur ADMIN. */

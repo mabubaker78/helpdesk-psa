@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
+import type { UserProvisioningService } from '../auth/user-provisioning.service';
 import type { TenantPrismaClient } from '../prisma/tenant-prisma';
 import { MESSAGES, translateDbError, UsersService } from './users.service';
 
@@ -31,7 +32,7 @@ describe('UsersService.update', () => {
   const prisma = {
     user: { findUnique, count, update },
   } as unknown as TenantPrismaClient;
-  const service = new UsersService(prisma);
+  const service = new UsersService(prisma, {} as UserProvisioningService);
 
   const ACTOR = 'actor';
   const TARGET = 'target';
@@ -184,6 +185,76 @@ describe('UsersService.update', () => {
     await expect(
       service.update(ACTOR, TARGET, { role: 'EMPLOYEE' }),
     ).rejects.toThrow(new ConflictException(MESSAGES.lastAdmin));
+  });
+});
+
+describe('UsersService.create / reissueInvite', () => {
+  const findUnique = jest.fn();
+  const findUniqueOrThrow = jest.fn();
+  const prisma = {
+    user: { findUnique, findUniqueOrThrow },
+  } as unknown as TenantPrismaClient;
+  const createWithInvite = jest.fn();
+  const reissueInvite = jest.fn();
+  const provisioning = {
+    createWithInvite,
+    reissueInvite,
+  } as unknown as UserProvisioningService;
+  const service = new UsersService(prisma, provisioning);
+
+  const invite = {
+    inviteLink: 'http://x/passwort-setzen#token=t',
+    inviteExpiresAt: '2026-12-06T00:00:00.000Z',
+  };
+  const dto = {
+    name: 'Neu',
+    email: 'neu@example.com',
+    role: 'EMPLOYEE' as const,
+  };
+
+  beforeEach(() => jest.resetAllMocks());
+
+  it('legt an und liefert Nutzer (über den Tenant-Client gelesen) mit Link', async () => {
+    createWithInvite.mockResolvedValue({ userId: 'u1', ...invite });
+    findUniqueOrThrow.mockResolvedValue({ id: 'u1', name: 'Neu' });
+
+    await expect(service.create(dto)).resolves.toEqual({
+      user: { id: 'u1', name: 'Neu' },
+      ...invite,
+    });
+    expect(findUniqueOrThrow).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'u1' } }),
+    );
+  });
+
+  it('Vorgesetzter nicht in der eigenen Firma: 400, es wird nichts angelegt', async () => {
+    findUnique.mockResolvedValue(null);
+    await expect(
+      service.create({ ...dto, supervisorId: 'fremd' }),
+    ).rejects.toThrow(new BadRequestException(MESSAGES.supervisorNotFound));
+    expect(createWithInvite).not.toHaveBeenCalled();
+  });
+
+  it('Vorgesetzter mit Rolle EMPLOYEE: 400, es wird nichts angelegt', async () => {
+    findUnique.mockResolvedValue({ role: 'EMPLOYEE' });
+    await expect(
+      service.create({ ...dto, supervisorId: 'boss' }),
+    ).rejects.toThrow(new BadRequestException(MESSAGES.supervisorRole));
+    expect(createWithInvite).not.toHaveBeenCalled();
+  });
+
+  it('neuer Link für Nutzer einer anderen Firma: 404, Better Auth wird nicht gefragt', async () => {
+    findUnique.mockResolvedValue(null);
+    await expect(service.reissueInvite('fremd')).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(reissueInvite).not.toHaveBeenCalled();
+  });
+
+  it('neuer Link für Nutzer der eigenen Firma', async () => {
+    findUnique.mockResolvedValue({ id: 'u1' });
+    reissueInvite.mockResolvedValue(invite);
+    await expect(service.reissueInvite('u1')).resolves.toEqual(invite);
   });
 });
 

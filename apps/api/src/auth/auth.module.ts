@@ -8,6 +8,7 @@ import { AuthGuard } from './auth.guard';
 import { AuthPrismaService } from './auth-prisma.service';
 import { MeController } from './me.controller';
 import { RolesGuard } from './roles.guard';
+import { UserProvisioningService } from './user-provisioning.service';
 
 @Global()
 @Module({
@@ -31,7 +32,9 @@ import { RolesGuard } from './roles.guard';
     // braucht die Session, die der AuthGuard anhängt.
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
+    // Nutzer anlegen und Einladungslinks – für UsersModule.
+    UserProvisioningService,
   ],
-  exports: [AUTH],
+  exports: [AUTH, UserProvisioningService],
 })
 export class AuthModule {}

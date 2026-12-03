@@ -6,14 +6,15 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type { UserListItem } from '@helpdesk/shared';
+import type { CreatedUser, Invite, UserListItem } from '@helpdesk/shared';
 import type { Role } from '../auth/auth';
+import { UserProvisioningService } from '../auth/user-provisioning.service';
 import { LAST_ADMIN_SQLSTATE, postgresErrorCode } from '../prisma/db-error';
 import {
   TENANT_PRISMA,
   type TenantPrismaClient,
 } from '../prisma/tenant-prisma';
-import type { UpdateUserDto } from './users.dto';
+import type { CreateUserDto, UpdateUserDto } from './users.dto';
 
 /** Rollen, die Vorgesetzte sein dürfen. */
 export const SUPERVISOR_ROLES: readonly Role[] = ['ADMIN', 'TEAMLEAD'];
@@ -44,7 +45,41 @@ export const MESSAGES = {
 export class UsersService {
   constructor(
     @Inject(TENANT_PRISMA) private readonly prisma: TenantPrismaClient,
+    private readonly provisioning: UserProvisioningService,
   ) {}
+
+  /**
+   * Legt einen Nutzer in der Firma der Anfrage an und liefert einmalig den
+   * Einladungslink. tenantId kommt aus dem Kontext (UserProvisioningService),
+   * nie aus dem Body – die ValidationPipe lehnt sie dort ohnehin ab.
+   */
+  async create(dto: CreateUserDto): Promise<CreatedUser> {
+    if (dto.supervisorId) {
+      await this.assertSupervisor(dto.supervisorId);
+    }
+    const { userId, ...invite } = await this.provisioning.createWithInvite(dto);
+
+    // Über den Tenant-Client lesen: belegt zugleich, dass der neue Nutzer in
+    // der eigenen Firma liegt.
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: LIST_SELECT,
+    });
+    return { user, ...invite };
+  }
+
+  /** Neuer Einladungslink für einen Nutzer der eigenen Firma ohne Passwort. */
+  async reissueInvite(id: string): Promise<Invite> {
+    // Nutzer anderer Firmen findet der Tenant-Client nicht: 404.
+    const exists = await this.prisma.user.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!exists) {
+      throw new NotFoundException(MESSAGES.notFound);
+    }
+    return this.provisioning.reissueInvite(id);
+  }
 
   /**
    * Nutzer der eigenen Firma. Bewusst OHNE where: Den Filter auf den
@@ -116,16 +151,7 @@ export class UsersService {
       if (dto.supervisorId === id) {
         throw new BadRequestException(MESSAGES.supervisorSelf);
       }
-      const supervisor = await this.prisma.user.findUnique({
-        where: { id: dto.supervisorId },
-        select: { role: true },
-      });
-      if (!supervisor) {
-        throw new BadRequestException(MESSAGES.supervisorNotFound);
-      }
-      if (!SUPERVISOR_ROLES.includes(supervisor.role)) {
-        throw new BadRequestException(MESSAGES.supervisorRole);
-      }
+      await this.assertSupervisor(dto.supervisorId);
     }
 
     try {
@@ -136,6 +162,20 @@ export class UsersService {
       });
     } catch (error) {
       throw translateDbError(error);
+    }
+  }
+
+  /** Vorgesetzter muss in der eigenen Firma existieren und ADMIN/TEAMLEAD sein. */
+  private async assertSupervisor(supervisorId: string): Promise<void> {
+    const supervisor = await this.prisma.user.findUnique({
+      where: { id: supervisorId },
+      select: { role: true },
+    });
+    if (!supervisor) {
+      throw new BadRequestException(MESSAGES.supervisorNotFound);
+    }
+    if (!SUPERVISOR_ROLES.includes(supervisor.role)) {
+      throw new BadRequestException(MESSAGES.supervisorRole);
     }
   }
 }
