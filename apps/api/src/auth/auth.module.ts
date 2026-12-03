@@ -7,6 +7,7 @@ import { AUTH } from './auth.constants';
 import { AuthGuard } from './auth.guard';
 import { AuthPrismaService } from './auth-prisma.service';
 import { MeController } from './me.controller';
+import { RolesGuard } from './roles.guard';
 
 @Global()
 @Module({
@@ -25,8 +26,11 @@ import { MeController } from './me.controller';
           baseURL: config.getOrThrow<string>('BETTER_AUTH_URL'),
         }),
     },
-    // Guard global registrieren: gilt für alle Controller der App.
+    // Guards global registrieren: gelten für alle Controller der App.
+    // Nest führt globale Guards in dieser Reihenfolge aus – der RolesGuard
+    // braucht die Session, die der AuthGuard anhängt.
     { provide: APP_GUARD, useClass: AuthGuard },
+    { provide: APP_GUARD, useClass: RolesGuard },
   ],
   exports: [AUTH],
 })
