@@ -1,0 +1,161 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '../generated/prisma/client';
+import type { TenantPrismaClient } from '../prisma/tenant-prisma';
+import { MESSAGES, translateDbError, UsersService } from './users.service';
+
+/** Prisma-Fehler in der Form, die adapter-pg liefert (ermittelt gegen die echte DB). */
+function dbError(prismaCode: string, sqlstate: string) {
+  return new Prisma.PrismaClientKnownRequestError('DB-Fehler', {
+    code: prismaCode,
+    clientVersion: 'test',
+    meta: {
+      driverAdapterError: {
+        cause: {
+          originalCode: sqlstate,
+          originalMessage: 'enthält Zeilendaten',
+        },
+      },
+    },
+  });
+}
+
+describe('UsersService.update', () => {
+  const findUnique = jest.fn();
+  const count = jest.fn();
+  const update = jest.fn();
+  const prisma = {
+    user: { findUnique, count, update },
+  } as unknown as TenantPrismaClient;
+  const service = new UsersService(prisma);
+
+  const ACTOR = 'actor';
+  const TARGET = 'target';
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+    update.mockResolvedValue({ id: TARGET });
+  });
+
+  /** findUnique: Ziel-Nutzer und ggf. Vorgesetzter nach id. */
+  function users(byId: Record<string, { role: string } | null>) {
+    findUnique.mockImplementation(({ where }: { where: { id: string } }) =>
+      Promise.resolve(byId[where.id] ?? null),
+    );
+  }
+
+  it('leerer Body: 400', async () => {
+    await expect(service.update(ACTOR, TARGET, {})).rejects.toThrow(
+      new BadRequestException(MESSAGES.noChange),
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('Nutzer nicht gefunden (auch andere Firma): 404', async () => {
+    users({});
+    await expect(
+      service.update(ACTOR, TARGET, { role: 'TEAMLEAD' }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('Admin entzieht sich selbst die Admin-Rolle: 403', async () => {
+    users({ [ACTOR]: { role: 'ADMIN' } });
+    await expect(
+      service.update(ACTOR, ACTOR, { role: 'EMPLOYEE' }),
+    ).rejects.toThrow(new ForbiddenException(MESSAGES.selfDemotion));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('Admin ändert eigenen Vorgesetzten: erlaubt', async () => {
+    users({ [ACTOR]: { role: 'ADMIN' }, boss: { role: 'ADMIN' } });
+    await service.update(ACTOR, ACTOR, { supervisorId: 'boss' });
+    expect(update).toHaveBeenCalled();
+  });
+
+  it('letzter Admin: 409', async () => {
+    users({ [TARGET]: { role: 'ADMIN' } });
+    count.mockResolvedValue(0);
+    await expect(
+      service.update(ACTOR, TARGET, { role: 'TEAMLEAD' }),
+    ).rejects.toThrow(new ConflictException(MESSAGES.lastAdmin));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('einen von mehreren Admins herabstufen: erlaubt', async () => {
+    users({ [TARGET]: { role: 'ADMIN' } });
+    count.mockResolvedValue(1);
+    await service.update(ACTOR, TARGET, { role: 'TEAMLEAD' });
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: TARGET },
+        data: { role: 'TEAMLEAD' },
+      }),
+    );
+  });
+
+  describe('Vorgesetzter', () => {
+    it('nicht gefunden (auch andere Firma): 400 mit neutraler Meldung', async () => {
+      users({ [TARGET]: { role: 'EMPLOYEE' } });
+      await expect(
+        service.update(ACTOR, TARGET, { supervisorId: 'fremd' }),
+      ).rejects.toThrow(new BadRequestException(MESSAGES.supervisorNotFound));
+    });
+
+    it.each(['EMPLOYEE', 'CUSTOMER'])('mit Rolle %s: 400', async (role) => {
+      users({ [TARGET]: { role: 'EMPLOYEE' }, boss: { role } });
+      await expect(
+        service.update(ACTOR, TARGET, { supervisorId: 'boss' }),
+      ).rejects.toThrow(new BadRequestException(MESSAGES.supervisorRole));
+    });
+
+    it('sich selbst: 400', async () => {
+      users({ [TARGET]: { role: 'TEAMLEAD' } });
+      await expect(
+        service.update(ACTOR, TARGET, { supervisorId: TARGET }),
+      ).rejects.toThrow(new BadRequestException(MESSAGES.supervisorSelf));
+    });
+
+    it('null entfernt den Vorgesetzten', async () => {
+      users({ [TARGET]: { role: 'EMPLOYEE' } });
+      await service.update(ACTOR, TARGET, { supervisorId: null });
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { role: undefined, supervisorId: null },
+        }),
+      );
+    });
+  });
+
+  it('Trigger meldet letzten Admin (gleichzeitige Anfragen): 409', async () => {
+    users({ [TARGET]: { role: 'ADMIN' } });
+    count.mockResolvedValue(1);
+    update.mockRejectedValue(dbError('P2039', 'HD001'));
+    await expect(
+      service.update(ACTOR, TARGET, { role: 'EMPLOYEE' }),
+    ).rejects.toThrow(new ConflictException(MESSAGES.lastAdmin));
+  });
+});
+
+describe('translateDbError', () => {
+  it.each([
+    ['P2039', 'HD001', ConflictException, MESSAGES.lastAdmin],
+    ['P2003', '23503', BadRequestException, MESSAGES.supervisorNotFound],
+    ['P2039', '23514', BadRequestException, MESSAGES.supervisorSelf],
+  ])('%s/%s → feste Meldung ohne DB-Text', (code, sqlstate, type, message) => {
+    const result = translateDbError(dbError(code, sqlstate));
+    expect(result).toBeInstanceOf(type);
+    expect((result as Error).message).toBe(message);
+  });
+
+  it('unbekannte Fehler bleiben unverändert (→ 500)', () => {
+    const unknownDb = dbError('P2039', '40001');
+    const other = new Error('irgendwas');
+    expect(translateDbError(unknownDb)).toBe(unknownDb);
+    expect(translateDbError(other)).toBe(other);
+  });
+});
