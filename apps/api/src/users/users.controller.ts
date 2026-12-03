@@ -60,7 +60,10 @@ export class UsersController {
   @ApiNotFoundResponse({
     description: 'Nutzer nicht gefunden (auch: Nutzer anderer Firmen)',
   })
-  @ApiConflictResponse({ description: 'Letzte Admin-Rolle der Firma' })
+  @ApiConflictResponse({
+    description:
+      'Letzte Admin-Rolle der Firma, oder Herabstufung zu EMPLOYEE/CUSTOMER, solange noch Mitarbeiter zugeordnet sind',
+  })
   update(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() dto: UpdateUserDto,

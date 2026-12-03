@@ -48,6 +48,19 @@ describe('UsersService.update', () => {
     );
   }
 
+  /** count: andere Admins (where.role) bzw. zugeordnete Mitarbeiter (where.supervisorId). */
+  function counts({
+    admins = 1,
+    reports = 0,
+  }: {
+    admins?: number;
+    reports?: number;
+  }) {
+    count.mockImplementation(({ where }: { where: { role?: string } }) =>
+      Promise.resolve(where.role === 'ADMIN' ? admins : reports),
+    );
+  }
+
   it('leerer Body: 400', async () => {
     await expect(service.update(ACTOR, TARGET, {})).rejects.toThrow(
       new BadRequestException(MESSAGES.noChange),
@@ -79,7 +92,7 @@ describe('UsersService.update', () => {
 
   it('letzter Admin: 409', async () => {
     users({ [TARGET]: { role: 'ADMIN' } });
-    count.mockResolvedValue(0);
+    counts({ admins: 0 });
     await expect(
       service.update(ACTOR, TARGET, { role: 'TEAMLEAD' }),
     ).rejects.toThrow(new ConflictException(MESSAGES.lastAdmin));
@@ -88,7 +101,7 @@ describe('UsersService.update', () => {
 
   it('einen von mehreren Admins herabstufen: erlaubt', async () => {
     users({ [TARGET]: { role: 'ADMIN' } });
-    count.mockResolvedValue(1);
+    counts({ admins: 1 });
     await service.update(ACTOR, TARGET, { role: 'TEAMLEAD' });
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -96,6 +109,39 @@ describe('UsersService.update', () => {
         data: { role: 'TEAMLEAD' },
       }),
     );
+  });
+
+  describe('Herabstufen mit zugeordneten Mitarbeitern', () => {
+    it.each([
+      ['ADMIN', 'EMPLOYEE'],
+      ['ADMIN', 'CUSTOMER'],
+      ['TEAMLEAD', 'EMPLOYEE'],
+      ['TEAMLEAD', 'CUSTOMER'],
+    ])('%s → %s mit Mitarbeitern: 409', async (from, to) => {
+      users({ [TARGET]: { role: from } });
+      counts({ admins: 1, reports: 2 });
+      await expect(
+        service.update(ACTOR, TARGET, { role: to as 'EMPLOYEE' }),
+      ).rejects.toThrow(new ConflictException(MESSAGES.hasReports));
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['ADMIN', 'TEAMLEAD'],
+      ['TEAMLEAD', 'ADMIN'],
+    ])('%s → %s mit Mitarbeitern: erlaubt', async (from, to) => {
+      users({ [TARGET]: { role: from } });
+      counts({ admins: 1, reports: 2 });
+      await service.update(ACTOR, TARGET, { role: to as 'ADMIN' });
+      expect(update).toHaveBeenCalled();
+    });
+
+    it('TEAMLEAD ohne Mitarbeiter → EMPLOYEE: erlaubt', async () => {
+      users({ [TARGET]: { role: 'TEAMLEAD' } });
+      counts({ reports: 0 });
+      await service.update(ACTOR, TARGET, { role: 'EMPLOYEE' });
+      expect(update).toHaveBeenCalled();
+    });
   });
 
   describe('Vorgesetzter', () => {
@@ -133,7 +179,7 @@ describe('UsersService.update', () => {
 
   it('Trigger meldet letzten Admin (gleichzeitige Anfragen): 409', async () => {
     users({ [TARGET]: { role: 'ADMIN' } });
-    count.mockResolvedValue(1);
+    counts({ admins: 1 });
     update.mockRejectedValue(dbError('P2039', 'HD001'));
     await expect(
       service.update(ACTOR, TARGET, { role: 'EMPLOYEE' }),

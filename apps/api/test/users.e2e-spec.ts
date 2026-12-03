@@ -224,6 +224,43 @@ describe('Mitarbeiter /api/users (e2e)', () => {
         .expect(400);
     });
 
+    it('Vorgesetzter mit Mitarbeitern kann nicht zu EMPLOYEE herabgestuft werden: 409', async () => {
+      await admin
+        .patch(`/api/users/${users.employee.id}`)
+        .send({ supervisorId: users.teamlead.id })
+        .expect(200);
+      try {
+        const res = await admin
+          .patch(`/api/users/${users.teamlead.id}`)
+          .send({ role: 'EMPLOYEE' })
+          .expect(409);
+        expect(res.body.message).toBe(
+          'Dieser Nutzer ist noch Vorgesetzter. Bitte erst seine Mitarbeiter neu zuordnen.',
+        );
+        expect((await stored('teamlead')).role).toBe('TEAMLEAD');
+
+        // Nach dem Neuzuordnen klappt es.
+        await admin
+          .patch(`/api/users/${users.employee.id}`)
+          .send({ supervisorId: null })
+          .expect(200);
+        await admin
+          .patch(`/api/users/${users.teamlead.id}`)
+          .send({ role: 'EMPLOYEE' })
+          .expect(200);
+      } finally {
+        // Ausgangszustand für die übrigen Tests.
+        await prisma.user.update({
+          where: { id: users.employee.id },
+          data: { supervisorId: null },
+        });
+        await prisma.user.update({
+          where: { id: users.teamlead.id },
+          data: { role: 'TEAMLEAD' },
+        });
+      }
+    });
+
     it('Admin entzieht sich selbst die Admin-Rolle: 403', async () => {
       await admin
         .patch(`/api/users/${users.admin.id}`)

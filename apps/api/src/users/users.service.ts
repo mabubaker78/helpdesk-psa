@@ -32,6 +32,8 @@ export const MESSAGES = {
   notFound: 'Nutzer nicht gefunden.',
   selfDemotion: 'Sie können sich nicht selbst die Admin-Rolle entziehen.',
   lastAdmin: 'Die letzte Admin-Rolle einer Firma kann nicht entfernt werden.',
+  hasReports:
+    'Dieser Nutzer ist noch Vorgesetzter. Bitte erst seine Mitarbeiter neu zuordnen.',
   // Gleiche Meldung für "gibt es nicht" und "andere Firma": nichts verraten.
   supervisorNotFound: 'Vorgesetzter nicht gefunden.',
   supervisorRole: 'Vorgesetzter muss die Rolle ADMIN oder TEAMLEAD haben.',
@@ -92,6 +94,21 @@ export class UsersService {
       });
       if (otherAdmins === 0) {
         throw new ConflictException(MESSAGES.lastAdmin);
+      }
+    }
+
+    // Wer noch Mitarbeiter hat, bleibt Vorgesetzter (ADMIN/TEAMLEAD), bis
+    // sie neu zugeordnet sind. Wechsel ADMIN ↔ TEAMLEAD bleibt erlaubt.
+    if (
+      dto.role !== undefined &&
+      SUPERVISOR_ROLES.includes(target.role) &&
+      !SUPERVISOR_ROLES.includes(dto.role)
+    ) {
+      const reports = await this.prisma.user.count({
+        where: { supervisorId: id },
+      });
+      if (reports > 0) {
+        throw new ConflictException(MESSAGES.hasReports);
       }
     }
 
