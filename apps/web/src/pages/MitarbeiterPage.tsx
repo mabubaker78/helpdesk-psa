@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Role, UserListItem } from '@helpdesk/shared'
 import { ConfirmDialog, type Confirmation } from '@/components/ConfirmDialog'
+import { ErrorDialog } from '@/components/ErrorDialog'
 import { CreateUserDialog } from '@/components/mitarbeiter/CreateUserDialog'
 import {
   InviteLinkDialog,
@@ -31,12 +32,16 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /**
  * Admin-Seite „Mitarbeiter“: Liste, anlegen, Rolle und Vorgesetzten ändern.
  * Jede Änderung erst nach Rückfrage. Alle Regeln (letzter Admin, Vorgesetzter
- * derselben Firma, …) prüft die API; hier werden ihre Meldungen angezeigt.
+ * derselben Firma, …) prüft die API. Lehnt sie ab, erscheint ihre Meldung in
+ * einem Dialog, und die Auswahl zeigt wieder den gespeicherten Wert.
  */
 export function MitarbeiterPage() {
   const { data: session } = authClient.useSession()
   const [users, setUsers] = useState<UserListItem[] | null>(null)
+  /** Fehler beim Laden der Liste (Zeile über der Tabelle). */
   const [error, setError] = useState<string | null>(null)
+  /** Abgelehnte Änderung (Dialog, muss bestätigt werden). */
+  const [rejection, setRejection] = useState<string | null>(null)
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [invite, setInvite] = useState<InviteForUser | null>(null)
@@ -56,21 +61,25 @@ export function MitarbeiterPage() {
   const load = useCallback(async () => {
     try {
       setUsers(await listUsers())
+      setError(null)
     } catch (e) {
       setError(message(e))
     }
   }, [])
 
-  /** Führt eine bestätigte Änderung aus, lädt neu und zeigt Fehler an. */
+  /**
+   * Führt eine bestätigte Änderung aus und lädt neu. Die Selects sind
+   * kontrolliert (`value` aus `users`), zeigen also nach einer Ablehnung
+   * automatisch wieder den gespeicherten Wert.
+   */
   function ask(confirm: Omit<Confirmation, 'run'>, action: () => Promise<void>) {
     setConfirmation({
       ...confirm,
       run: async () => {
         try {
           await action()
-          setError(null)
         } catch (e) {
-          setError(message(e))
+          setRejection(message(e))
         }
         await load()
       },
@@ -229,13 +238,13 @@ export function MitarbeiterPage() {
         onOpenChange={setCreateOpen}
         supervisors={supervisorOptions().filter((u): u is UserListItem => !!u.role)}
         onCreated={(result) => {
-          setError(null)
           setInvite({ name: result.user.name, invite: result })
           void load()
         }}
       />
       <ConfirmDialog confirmation={confirmation} onClose={() => setConfirmation(null)} />
       <InviteLinkDialog value={invite} onClose={() => setInvite(null)} />
+      <ErrorDialog message={rejection} onClose={() => setRejection(null)} />
     </section>
   )
 }
