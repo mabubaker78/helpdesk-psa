@@ -534,4 +534,104 @@ describe('Mitarbeiter /api/users (e2e)', () => {
         .expect(404);
     });
   });
+
+  /**
+   * Rollen-Matrix über HTTP: EMPLOYEE und CUSTOMER bekommen auf JEDER Route
+   * unter /api/users 403, und in der Datenbank ändert sich nichts.
+   * Läuft zuletzt, weil hier ein zusätzlicher Nutzer in Firma A entsteht.
+   */
+  describe('EMPLOYEE und CUSTOMER: 403 auf allen /api/users-Routen', () => {
+    type Agent = Awaited<ReturnType<typeof loginAs>>;
+    type Call = (agent: Agent, key: string) => ReturnType<Agent['get']>;
+
+    const agents: Record<string, Agent> = {};
+    beforeAll(async () => {
+      // Nutzer OHNE Passwort: für ihn wäre ein neuer Einladungslink erlaubt –
+      // so prüft der Test wirklich die Rolle und nicht die Passwort-Regel.
+      const ctx = await app.get<Auth>(AUTH).$context;
+      const email = `users-pending-${run}@example.com`;
+      const pending = await ctx.internalAdapter.createUser(
+        {
+          email,
+          name: 'pending',
+          emailVerified: false,
+          role: 'EMPLOYEE',
+          tenantId: users.admin.tenantId,
+        },
+        { method: 'admin' },
+      );
+      users.pending = { id: pending.id, email, tenantId: pending.tenantId };
+
+      for (const key of ['employee', 'customer']) {
+        agents[key] = await loginAs(key);
+      }
+    });
+
+    /** Alles, was eine der Routen verändern könnte: Nutzer und Einladungs-Tokens. */
+    async function snapshot() {
+      const all = await prisma.user.findMany({
+        where: { tenantId: { in: tenantIds } },
+        select: {
+          id: true,
+          email: true,
+          role: true,
+          supervisorId: true,
+          tenantId: true,
+          updatedAt: true,
+        },
+        orderBy: { id: 'asc' },
+      });
+      const verifications = await prisma.verification.findMany({
+        where: { value: { in: all.map((u) => u.id) } },
+        select: { id: true },
+        orderBy: { id: 'asc' },
+      });
+      return { users: all, verifications };
+    }
+
+    const routes: [string, Call][] = [
+      ['GET /api/users', (a) => a.get('/api/users')],
+      [
+        'POST /api/users',
+        (a, key) =>
+          a.post('/api/users').send({
+            name: 'Unerlaubt',
+            email: `neu-verboten-${key}-${run}@example.com`,
+            role: 'ADMIN',
+          }),
+      ],
+      [
+        'POST /api/users/:id/invite-link',
+        (a) => a.post(`/api/users/${users.pending.id}/invite-link`),
+      ],
+      [
+        // Versuch, sich selbst zum Admin zu machen.
+        'PATCH /api/users/:id',
+        (a, key) => a.patch(`/api/users/${users[key].id}`).send({ role: 'ADMIN' }),
+      ],
+    ];
+
+    it.each(
+      routes.flatMap(([name, call]) =>
+        ['employee', 'customer'].map((key) => [key, name, call] as const),
+      ),
+    )('%s: %s → 403, nichts geändert (Akzeptanzkriterium)', async (key, _name, call) => {
+      const before = await snapshot();
+      await call(agents[key], key).expect(403);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it.each(routes.filter(([name]) => name !== 'GET /api/users'))(
+      'Rolle aus Query, Header oder Body wird ignoriert: %s (Gegenprobe)',
+      async (_name, call) => {
+        const before = await snapshot();
+        await call(agents.employee, 'employee')
+          .query({ role: 'ADMIN' })
+          .set('x-role', 'ADMIN')
+          .set('x-user-role', 'ADMIN')
+          .expect(403);
+        expect(await snapshot()).toEqual(before);
+      },
+    );
+  });
 });
