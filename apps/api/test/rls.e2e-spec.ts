@@ -1,7 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { TENANT_MODELS } from './../src/tenant/tenant-extension';
+import type { Role } from './../src/auth/auth';
 import { createSystemPrisma } from './system-prisma';
+
+/** Wartet, bis `check` wahr ist (höchstens `timeoutMs`). */
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error('waitFor: Zeitüberschreitung');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
 
 /**
  * Schicht 3: Row Level Security direkt in PostgreSQL – ohne App und ohne
@@ -11,10 +21,14 @@ describe('Row Level Security (DB)', () => {
   const run = randomUUID().slice(0, 8);
   const prisma = createSystemPrisma(); // lädt auch die .env
   let app: Client; // Verbindung als helpdesk_app
+  let app2: Client; // zweite Verbindung als helpdesk_app (Nebenläufigkeit)
   let tenantA: string;
   let tenantB: string;
   let userA: string;
   let userB: string;
+  let adminA1: string;
+  let adminA2: string;
+  let adminB: string;
 
   /** Führt `fn` in einer Transaktion mit gesetztem Tenant aus und rollt zurück. */
   async function asTenant<T>(tenantId: string | null, fn: () => Promise<T>): Promise<T> {
@@ -34,23 +48,35 @@ describe('Row Level Security (DB)', () => {
     if (!appUrl) throw new Error('APP_DATABASE_URL fehlt in der .env');
     app = new Client({ connectionString: appUrl });
     await app.connect();
+    app2 = new Client({ connectionString: appUrl });
+    await app2.connect();
 
     // Testdaten über den Owner-Zugang (umgeht RLS).
-    const create = async (name: string) => {
-      const tenant = await prisma.tenant.create({
-        data: { name: `RLS ${name}`, slug: `rls-${name.toLowerCase()}-${run}` },
-      });
-      const user = await prisma.user.create({
-        data: { name, email: `rls-${name.toLowerCase()}-${run}@example.com`, tenantId: tenant.id },
-      });
-      return { tenantId: tenant.id, userId: user.id };
-    };
-    ({ tenantId: tenantA, userId: userA } = await create('A'));
-    ({ tenantId: tenantB, userId: userB } = await create('B'));
+    const createTenant = async (name: string) =>
+      (
+        await prisma.tenant.create({
+          data: { name: `RLS ${name}`, slug: `rls-${name.toLowerCase()}-${run}` },
+        })
+      ).id;
+    const createUser = async (tenantId: string, name: string, role: Role = 'EMPLOYEE') =>
+      (
+        await prisma.user.create({
+          data: { name, email: `rls-${name}-${run}@example.com`, tenantId, role },
+        })
+      ).id;
+
+    tenantA = await createTenant('A');
+    tenantB = await createTenant('B');
+    userA = await createUser(tenantA, 'a');
+    adminA1 = await createUser(tenantA, 'a-admin1', 'ADMIN');
+    adminA2 = await createUser(tenantA, 'a-admin2', 'ADMIN');
+    userB = await createUser(tenantB, 'b');
+    adminB = await createUser(tenantB, 'b-admin', 'ADMIN');
   });
 
   afterAll(async () => {
     await app.end();
+    await app2.end();
     await prisma.user.deleteMany({ where: { tenantId: { in: [tenantA, tenantB] } } });
     await prisma.tenant.deleteMany({ where: { id: { in: [tenantA, tenantB] } } });
     await prisma.$disconnect();
@@ -81,15 +107,16 @@ describe('Row Level Security (DB)', () => {
       expect(rows).toEqual([{ id: tenantA }]);
     });
 
-    // S1.0: Die App-Rolle darf nur lesen – auch im eigenen Tenant wird jeder
-    // Schreibversuch abgelehnt. Policy-Tests für Schreibzugriffe kommen mit S1.3.
+    // S1.3: Die App-Rolle darf nur die Spalten role, supervisorId und
+    // updatedAt ändern – alles andere bleibt verboten.
     it.each([
       [
         'INSERT (eigener Tenant)',
         `INSERT INTO "User" (id, name, email, "tenantId", "updatedAt") VALUES ($1, 'X', $2, $3, now())`,
         () => [randomUUID(), `rls-x-${run}@example.com`, tenantA],
       ],
-      ['UPDATE (eigener Nutzer)', `UPDATE "User" SET name = 'gehackt' WHERE id = $1`, () => [userA]],
+      ['UPDATE name (eigener Nutzer)', `UPDATE "User" SET name = 'gehackt' WHERE id = $1`, () => [userA]],
+      ['UPDATE email (eigener Nutzer)', `UPDATE "User" SET email = 'x@example.com' WHERE id = $1`, () => [userA]],
       ['UPDATE (Nutzer nach B verschieben)', `UPDATE "User" SET "tenantId" = $1 WHERE id = $2`, () => [tenantB, userA]],
       ['DELETE (eigener Nutzer)', 'DELETE FROM "User" WHERE id = $1', () => [userA]],
       ['DELETE (Nutzer von B)', 'DELETE FROM "User" WHERE id = $1', () => [userB]],
@@ -97,6 +124,115 @@ describe('Row Level Security (DB)', () => {
       await expect(asTenant(tenantA, () => app.query(sql, params()))).rejects.toMatchObject({
         code: '42501', // permission denied
       });
+    });
+
+    it('role und supervisorId im eigenen Tenant ändern ist erlaubt', async () => {
+      const rows = await asTenant(tenantA, async () =>
+        (
+          await app.query<{ role: string; supervisorId: string }>(
+            `UPDATE "User" SET role = 'TEAMLEAD', "supervisorId" = $1, "updatedAt" = now()
+             WHERE id = $2 RETURNING role, "supervisorId"`,
+            [adminA1, userA],
+          )
+        ).rows,
+      );
+      expect(rows).toEqual([{ role: 'TEAMLEAD', supervisorId: adminA1 }]);
+    });
+
+    it('Nutzer von Firma B ändern trifft keine Zeile', async () => {
+      const { rowCount } = await asTenant(tenantA, () =>
+        app.query(`UPDATE "User" SET role = 'CUSTOMER' WHERE id = $1`, [userB]),
+      );
+      expect(rowCount).toBe(0);
+    });
+  });
+
+  describe('Vorgesetzter (Constraints)', () => {
+    it('Vorgesetzter aus Firma B: Fremdschlüssel greift (App-Rolle)', async () => {
+      await expect(
+        asTenant(tenantA, () =>
+          app.query(`UPDATE "User" SET "supervisorId" = $1 WHERE id = $2`, [adminB, userA]),
+        ),
+      ).rejects.toMatchObject({ code: '23503' }); // foreign_key_violation
+    });
+
+    it('Vorgesetzter aus Firma B: auch über den Owner-Zugang (ohne RLS) abgelehnt', async () => {
+      await expect(
+        prisma.$executeRaw`UPDATE "User" SET "supervisorId" = ${adminB} WHERE id = ${userA}`,
+      ).rejects.toThrow(/foreign key|User_supervisorId_tenantId_fkey/i);
+      const stored = await prisma.user.findUniqueOrThrow({ where: { id: userA } });
+      expect(stored.supervisorId).toBeNull();
+    });
+
+    it('sich selbst als Vorgesetzten eintragen: CHECK greift', async () => {
+      await expect(
+        asTenant(tenantA, () =>
+          app.query(`UPDATE "User" SET "supervisorId" = id WHERE id = $1`, [userA]),
+        ),
+      ).rejects.toMatchObject({ code: '23514' }); // check_violation
+    });
+  });
+
+  describe('Letzter Admin (Trigger)', () => {
+    const demote = (client: Client, id: string) =>
+      client.query(`UPDATE "User" SET role = 'EMPLOYEE' WHERE id = $1`, [id]);
+
+    it('einen von zwei Admins herabstufen ist erlaubt', async () => {
+      const { rowCount } = await asTenant(tenantA, () => demote(app, adminA1));
+      expect(rowCount).toBe(1);
+    });
+
+    it('den letzten Admin einer Firma herabstufen wird abgelehnt', async () => {
+      await expect(asTenant(tenantB, () => demote(app, adminB))).rejects.toMatchObject({
+        code: 'HD001',
+      });
+    });
+
+    it('beide Admins in einer Anweisung herabstufen wird abgelehnt', async () => {
+      await expect(
+        asTenant(tenantA, () =>
+          app.query(`UPDATE "User" SET role = 'EMPLOYEE' WHERE role = 'ADMIN'`),
+        ),
+      ).rejects.toMatchObject({ code: 'HD001' });
+    });
+
+    it('zwei Admins stufen sich gleichzeitig herab: genau einer scheitert', async () => {
+      const { pid: pid2 } = (
+        await app2.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+      ).rows[0];
+      try {
+        // Transaktion 1 stuft Admin 1 herab und hält die Sperre bis zum COMMIT.
+        await app.query('BEGIN');
+        await app.query("SELECT set_config('app.tenant_id', $1, true)", [tenantA]);
+        await demote(app, adminA1);
+
+        // Transaktion 2 stuft gleichzeitig Admin 2 herab – sie muss warten.
+        await app2.query('BEGIN');
+        await app2.query("SELECT set_config('app.tenant_id', $1, true)", [tenantA]);
+        const second = demote(app2, adminA2).then(
+          () => 'ok',
+          (error: { code?: string }) => error.code,
+        );
+
+        // Erst committen, wenn Transaktion 2 wirklich auf die Sperre wartet –
+        // sonst prüft der Test die Nebenläufigkeit gar nicht.
+        await waitFor(async () => {
+          const rows = await prisma.$queryRaw<{ waiting: boolean }[]>`
+            SELECT wait_event_type = 'Lock' AS waiting FROM pg_stat_activity WHERE pid = ${pid2}`;
+          return rows[0]?.waiting === true;
+        });
+        await app.query('COMMIT');
+
+        expect(await second).toBe('HD001');
+      } finally {
+        await app.query('ROLLBACK').catch(() => undefined);
+        await app2.query('ROLLBACK').catch(() => undefined);
+        // Ausgangszustand wiederherstellen (ADMIN setzen löst den Trigger nicht aus).
+        await prisma.user.updateMany({
+          where: { id: { in: [adminA1, adminA2] } },
+          data: { role: 'ADMIN' },
+        });
+      }
     });
   });
 
@@ -153,7 +289,8 @@ describe('Row Level Security (DB)', () => {
      */
     const ALLOWED: Record<string, Record<string, string[]>> = {
       helpdesk_app: {
-        User: ['SELECT'], // S1.0: nur lesen
+        // S1.3: ändern nur Rolle und Vorgesetzten (+ updatedAt von Prisma)
+        User: ['SELECT', 'UPDATE(role,supervisorId,updatedAt)'],
         Tenant: ['SELECT'],
       },
       helpdesk_auth: {
@@ -169,7 +306,9 @@ describe('Row Level Security (DB)', () => {
       '%s hat auf ALLEN Objekten in public genau die Rechte aus der Allowlist',
       async (role) => {
         // Tabellen, partitionierte Tabellen, Views, Materialized Views, Foreign Tables
-        // und Sequenzen. Spaltenrechte (GRANT SELECT (spalte)) zählen als "COLUMN".
+        // und Sequenzen. Spaltenrechte (GRANT UPDATE (spalte, …)) erscheinen einzeln,
+        // z. B. "UPDATE(role,supervisorId)" – nur wenn das Recht nicht ohnehin für
+        // die ganze Tabelle gilt.
         const rows = await prisma.$queryRaw<{ name: string; privileges: string[] }[]>`
           SELECT c.relname AS name,
                  CASE WHEN c.relkind = 'S' THEN
@@ -178,9 +317,13 @@ describe('Row Level Security (DB)', () => {
                  ELSE
                    ARRAY(SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p
                          WHERE has_table_privilege(${role}, c.oid, p))
-                   || CASE WHEN NOT has_table_privilege(${role}, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
-                                AND has_any_column_privilege(${role}, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
-                           THEN ARRAY['COLUMN'] ELSE ARRAY[]::text[] END
+                   || ARRAY(SELECT p || '(' || string_agg(a.attname, ',' ORDER BY a.attname) || ')'
+                            FROM unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) AS p
+                            JOIN pg_attribute a
+                              ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                            WHERE NOT has_table_privilege(${role}, c.oid, p)
+                              AND has_column_privilege(${role}, c.oid, a.attnum, p)
+                            GROUP BY p ORDER BY p)
                  END AS privileges
           FROM pg_class c
           JOIN pg_namespace ns ON ns.oid = c.relnamespace

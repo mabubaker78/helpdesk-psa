@@ -43,10 +43,21 @@ model User {
   tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
   role     Role   @default(EMPLOYEE)
 
+  // Vorgesetzter (S1.3). Der Fremdschlüssel umfasst tenantId: Die Datenbank
+  // lässt nur einen Vorgesetzten aus derselben Firma zu. Ist supervisorId
+  // NULL, wird nichts geprüft. Zusätzlich (nur in der Migration):
+  // CHECK gegen Selbstverweis. Kreise (A → B → A) sind nicht ausgeschlossen.
+  supervisorId String?
+  supervisor   User?   @relation("Supervisor", fields: [supervisorId, tenantId], references: [id, tenantId], onDelete: NoAction, onUpdate: NoAction)
+  reports      User[]  @relation("Supervisor")
+
   sessions Session[]
   accounts Account[]
 
+  // Ziel des zusammengesetzten Fremdschlüssels (id ist ohnehin eindeutig).
+  @@unique([id, tenantId])
   @@index([tenantId])
+  @@index([supervisorId])
 }
 
 model Session {

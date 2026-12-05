@@ -6,3 +6,5 @@ allowBuilds:
   prisma: true
   '@prisma/engines': true
   esbuild: false
+  # Telemetrie-Skript von swagger-ui-dist (über @nestjs/swagger) – nicht ausführen
+  '@scarf/scarf': false

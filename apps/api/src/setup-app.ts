@@ -1,3 +1,4 @@
+import { ValidationPipe } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Auth } from './auth/auth';
 import { AUTH } from './auth/auth.constants';
@@ -29,4 +30,11 @@ export function configureApp(app: NestExpressApplication): void {
 
   // 3. Alle Nest-Routen unter /api (z. B. GET /api/me).
   app.setGlobalPrefix('api');
+
+  // 4. Bodies gegen die DTOs prüfen. whitelist + forbidNonWhitelisted:
+  //    Jedes Feld, das im DTO nicht vorkommt (z. B. tenantId), ergibt 400 –
+  //    es wird nicht still entfernt und erreicht nie den Service.
+  app.useGlobalPipes(
+    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
+  );
 }

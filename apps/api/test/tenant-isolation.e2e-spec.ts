@@ -61,7 +61,12 @@ describe('Mandanten-Trennung GET /api/users (e2e)', () => {
       .expect(200);
     const res = await agent.get('/api/users').expect(200);
     await agent.post('/api/auth/sign-out').set('origin', origin).send({}).expect(200);
-    return res.body as { email: string; role: string }[];
+    const body = res.body as Record<string, unknown>[];
+    // Genau diese Felder (S1.3) – keine weiteren, z. B. kein tenantId.
+    for (const user of body) {
+      expect(Object.keys(user).sort()).toEqual(['email', 'id', 'name', 'role', 'supervisor']);
+    }
+    return body.map(({ email, role }) => ({ email, role }) as { email: string; role: string });
   }
 
   const sortiert = (users: { email: string; role: string }[]) =>
@@ -94,7 +99,7 @@ describe('Mandanten-Trennung GET /api/users (e2e)', () => {
     const sichtA = await usersSeenBy(firmaA.admin.email);
     const sichtB = await usersSeenBy(firmaB.admin.email);
 
-    // Genau die eigenen Nutzer (E-Mail, Rolle) – keine weiteren Felder.
+    // Genau die eigenen Nutzer (verglichen über E-Mail und Rolle).
     expect(sortiert(sichtA)).toEqual(sortiert(firmaA.users));
     expect(sortiert(sichtB)).toEqual(sortiert(firmaB.users));
 

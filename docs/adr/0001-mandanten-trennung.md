@@ -43,7 +43,7 @@ Drei DB-Rollen:
 | Rolle | Wer nutzt sie | Rechte |
 |---|---|---|
 | `helpdesk` (Owner, Superuser) | Migrationen, Seed, `db:roles`, Testdaten der e2e-Tests | alles, umgeht RLS |
-| `helpdesk_app` | `TENANT_PRISMA` (Fachcode), `APP_DATABASE_URL` | S1.0: nur `SELECT` auf `User` und `Tenant` |
+| `helpdesk_app` | `TENANT_PRISMA` (Fachcode), `APP_DATABASE_URL` | S1.0: nur `SELECT` auf `User` und `Tenant`. Ab S1.3 zusätzlich `UPDATE` auf die Spalten `role`, `supervisorId`, `updatedAt` von `User` |
 | `helpdesk_auth` | `AuthPrismaService` (nur Better Auth), `AUTH_DATABASE_URL` | `User`, `Account`: SELECT/INSERT/UPDATE. `Session`, `Verification`, `RateLimit`: auch DELETE. Keine Fachtabellen. |
 
 - Beide App-Rollen: kein Superuser, kein `BYPASSRLS`, nicht Eigentümer von Tabellen.
@@ -94,10 +94,24 @@ Der ungefilterte `AuthPrismaService` liegt in `src/auth/`, wird nur im `AuthModu
 - **Kosten:** Pro Abfrage laufen `BEGIN`, `set_config`, die Abfrage und `COMMIT`. Für die aktuelle Last ist das unkritisch.
 - **Verschachtelte Schreibzugriffe** (zum Beispiel `create` mit verschachteltem `connect` oder `create`) prüft die Erweiterung nicht. Sie deckt nur RLS ab.
 - **Prisma-Abfragen starten erst beim `await`.** Sie müssen innerhalb des Request-Kontexts abgewartet werden. In Controllern und Services ist das automatisch so. Für Jobs oder Hintergrundarbeit ohne Anfrage gibt es noch keinen Weg, dort wirft der Tenant-Client. Das wird entschieden, wenn es gebraucht wird.
-- **Die App-Rolle darf in S1.0 nur lesen.** Schreibrechte auf `User` kommen mit S1.3, zusammen mit Tests für die Schreib-Policies.
-- **`GET /api/users`** ist bis S1.3 für alle Nutzer einer Firma offen. Rollen-Guards sind nicht Teil von S1.0.
+- **Die App-Rolle darf in S1.0 nur lesen.** Schreibrechte auf `User` kamen mit S1.3 (siehe Nachtrag unten).
+- **`GET /api/users`** war bis S1.3 für alle Nutzer einer Firma offen. Seit S1.3 nur ADMIN und TEAMLEAD (`RolesGuard`).
 - **`helpdesk_auth` sieht alle Nutzer aller Firmen.** Das ist nötig für den Login und auf den `AuthPrismaService` beschränkt.
 - **Passwort im DB-Log:** `ALTER ROLE … PASSWORD` aus `db:roles` kann im PostgreSQL-Log landen, wenn `log_statement` auf `ddl` oder `all` steht. In Produktion `db:roles` nur mit passender Log-Einstellung ausführen.
 - **Neue Tabelle mit `tenantId`:** in `TENANT_MODELS` eintragen und in der Migration GRANT, RLS mit FORCE und eine Policy anlegen. Der Wächter-Test schlägt sonst fehl.
 - **e2e-Tests** setzen vor dem Lauf die Tabelle `RateLimit` zurück. Alle Logins kommen von 127.0.0.1 und teilen sich einen Zähler.
 - **Lokaler Reset:** Nach `prisma migrate reset` müssen `db:seed` und `db:roles` erneut laufen. Die Rollen bleiben bestehen, weil sie clusterweit gelten, aber die Daten sind weg.
+
+## Nachtrag S1.3: Schreibrechte, Vorgesetzter, letzter Admin
+
+Datum: 2026-12-05. Migration `20261203120000_user_supervisor`. Rollen-Matrix und Schutzregeln: [Zugriffskonzept](../compliance/zugriffskonzept.md).
+
+- **Spaltenrechte statt Tabellenrechte:** `GRANT UPDATE ("role", "supervisorId", "updatedAt") ON "User" TO helpdesk_app`. Name, E-Mail und `tenantId` kann die App-Rolle nicht ändern (42501), `INSERT` und `DELETE` hat sie nicht. Neue Nutzer legt Better Auth über `helpdesk_auth` an (`UserProvisioningService` in `src/auth/`, Tenant aus dem Request-Kontext). Der Allowlist-Test kennt Spaltenrechte und schlägt bei einem `GRANT UPDATE` auf die ganze Tabelle fehl.
+- **Vorgesetzter derselben Firma:** zusammengesetzter Fremdschlüssel `("supervisorId", "tenantId") → "User"("id", "tenantId")` mit Unique-Index auf `(id, tenantId)`. Ein Vorgesetzter aus einer anderen Firma ist damit in der Datenbank unmöglich, auch über den Owner-Zugang. `ON DELETE/UPDATE NO ACTION` (nicht `RESTRICT`), damit `deleteMany` in Tests und Aufräumskripten mehrere verknüpfte Zeilen in einem Befehl löschen kann. Dazu CHECK `"User_supervisor_not_self"`.
+- **Letzter Admin:** Trigger `user_keep_last_admin` nach `UPDATE OF role`, wenn ein `ADMIN` die Rolle verliert. Er nimmt eine Advisory-Lock pro Tenant (`pg_advisory_xact_lock`), damit zwei gleichzeitige Herabstufungen nicht beide durchkommen, und bricht mit SQLSTATE `HD001` ab, wenn kein anderer Admin bleibt. Der Server prüft dasselbe vorher und übersetzt `HD001` in 409. Getestet mit zwei gleichzeitigen Verbindungen.
+- **Prisma-Fehler:** Über `@prisma/adapter-pg` kommen Fremdschlüssel-Fehler als `P2003`, Trigger- und CHECK-Fehler als `P2039`. Der echte SQLSTATE steht in `meta.driverAdapterError.cause.originalCode` (`src/prisma/db-error.ts`). Die Original-Meldung enthält Zeilendaten und wird nie an den Client gegeben.
+
+**Bekannte Grenzen:**
+
+- **Kreise in der Vorgesetzten-Kette** (A → B → A) erkennt die Datenbank nicht, nur den direkten Selbstverweis. Lösung mit **S10.4** (Benachrichtigung an Vorgesetzte), sobald die Kette durchlaufen wird.
+- **Herabstufen eines Vorgesetzten mit Mitarbeitern** prüft nur der Server, ohne Sperre in der Datenbank (Risiko R5 im Zugriffskonzept).
