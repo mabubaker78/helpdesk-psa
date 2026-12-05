@@ -38,7 +38,7 @@ pnpm --filter api test -- -t "update-user"            # nach Testnamen
 pnpm --filter api test:e2e                            # test/*.e2e-spec.ts, braucht laufende DB
 ```
 
-Die e2e-Tests nutzen die echte DB aus `.env`, legen eigene Tenants/User über den Owner-Zugang an (`test/system-prisma.ts`) und löschen sie wieder. Jeder Login-Versuch zählt gegen das Rate Limit (5/min, lokal ein gemeinsamer Zähler). Darum leeren die Login-Tests vorher die Tabelle `RateLimit`.
+Die e2e-Tests nutzen die echte DB aus `.env`, legen eigene Tenants/User über den Owner-Zugang an (`test/system-prisma.ts`) und löschen sie wieder. Jeder Login-Versuch zählt gegen das Rate Limit (5/min, lokal ein gemeinsamer Zähler). Darum leeren die Login-Tests vorher die Tabelle `RateLimit`. `users.e2e-spec.ts` meldet jeden Nutzer zusätzlich mit eigener `X-Forwarded-For`-Adresse (`198.51.100.x`) an; das wirkt, weil `trust proxy` Loopback vertraut.
 
 Nach `prisma migrate reset` (löscht alle Daten) müssen `db:roles` und `db:seed` erneut laufen.
 
@@ -59,8 +59,13 @@ Browser → Vite-Dev-Server (:5173) → Proxy `/api` → API (:3000), mit `xfwd:
 2. Better-Auth-Middleware für `/api/auth/*`. Sie läuft **vor** dem Body-Parser, weil Better Auth den rohen Body braucht.
 3. JSON- und urlencoded-Parser
 4. Global Prefix `api`
+5. Globale `ValidationPipe` mit `whitelist`, `forbidNonWhitelisted` und `transform`: Unbekannte Felder im Body (z. B. `tenantId`) ergeben 400.
 
 Die e2e-Tests rufen dasselbe `configureApp()` auf. Neue globale Middleware gehört dorthin, nicht in `main.ts`.
+
+DTOs mit `class-validator`: Für Felder, die fehlen dürfen, aber nicht `null` sein dürfen, `@ValidateIf((_, v) => v !== undefined)` statt `@IsOptional()` nutzen. `@IsOptional()` lässt `null` durch.
+
+Swagger (`src/swagger.ts`) läuft unter `/api/docs`, aber nur bei `SWAGGER_ENABLED=true` **und** `NODE_ENV` ungleich `production`. `main.ts` richtet es ein, die e2e-Tests nicht. Neue Endpunkte bekommen `@ApiTags`, `@ApiOperation` und Antwort-DTOs.
 
 ### Auth (`apps/api/src/auth/`)
 
@@ -70,10 +75,15 @@ Die e2e-Tests rufen dasselbe `configureApp()` auf. Neue globale Middleware gehö
   - den Unit-Tests (`memoryAdapter`, Anfragen direkt über `auth.handler(new Request(...))`)
 - Bewusst **kein** `@thallesp/nestjs-better-auth`: Handler, Guard und Decorators sind selbst geschrieben.
 - **Globaler `AuthGuard`** (`APP_GUARD`): Jede Nest-Route braucht eine Session, außer sie ist mit `@AllowAnonymous()` markiert. Die Session steht danach in `request.authSession` und ist per `@CurrentSession()` erreichbar. Die Routen `/api/auth/*` beantwortet die Middleware, sie erreichen Nest gar nicht.
+- **Rollen:** Der globale `RolesGuard` läuft nach dem `AuthGuard` und prüft `@Roles('ADMIN', …)` gegen die Rolle aus `request.authSession`, nie aus Anfrage-Daten. Ohne `@Roles` reicht eine Session. `@Roles` zusammen mit `@AllowAnonymous` wird abgelehnt (fail closed). Rollen-Matrix: `docs/compliance/zugriffskonzept.md`.
 - **Mandanten:** ein eigenes `Tenant`-Modell, `User.tenantId` ist Pflicht. Das Organization-Plugin von Better Auth wird bewusst nicht genutzt. Die Trennung beschreibt der Abschnitt „Mandanten-Trennung“.
 - Better Auth nutzt `AuthPrismaService` (Rolle `helpdesk_auth`, `AUTH_DATABASE_URL`). Der Service liegt nur im `AuthModule` und wird **nicht exportiert**. Außerhalb von `src/auth/` verbietet oxlint den Import.
-- `role` und `tenantId` sind `additionalFields` mit **`input: false`**. Clients können sie über `sign-up` oder `update-user` nicht setzen, sonst könnte sich ein Mitarbeiter selbst zum Admin machen. Das sichern Tests in `auth.spec.ts` und `test/auth.e2e-spec.ts` ab. Niemals auf `input: true` stellen. Änderungen laufen nur über Server-Code, z. B. `ctx.internalAdapter`.
-- Öffentliche Registrierung ist aus (`disableSignUp`). User entstehen nur über Server-Code; der erste kommt aus dem Seed.
+- `role`, `tenantId` und `supervisorId` sind `additionalFields` mit **`input: false`**. Clients können sie über `sign-up` oder `update-user` nicht setzen, sonst könnte sich ein Mitarbeiter selbst zum Admin machen. Das sichern Tests in `auth.spec.ts` und `test/auth.e2e-spec.ts` ab. Niemals auf `input: true` stellen. Änderungen laufen nur über Server-Code, z. B. `ctx.internalAdapter`.
+- Öffentliche Registrierung ist aus (`disableSignUp`). User entstehen nur über Server-Code; der erste kommt aus dem Seed, weitere über `POST /api/users`.
+- **Anlegen und Einladungslink:** `UserProvisioningService` (in `src/auth/`, exportiert) legt Nutzer über `internalAdapter.createUser` an, ohne Passwort. Den Einladungslink erzeugt Better Auth selbst: `auth.api.requestPasswordReset` ruft `emailAndPassword.sendResetPassword` auf. Diese Funktion gibt das Token per AsyncLocalStorage an `captureResetToken` zurück (`invite-link.ts`) und löscht ältere Reset-Tokens des Nutzers. Ohne `captureResetToken` wird das Token verworfen. Ab S1.5 wird nur `sendResetPassword` gegen Mailversand getauscht.
+  - Link: `<BETTER_AUTH_URL>/passwort-setzen#token=…`. Das Token steht im Fragment und darf nie geloggt werden (e2e-Test schneidet stdout/stderr mit).
+  - 72 Stunden, einmal gültig. `minPasswordLength: 12`, `revokeSessionsOnPasswordReset: true`.
+  - `/request-password-reset` ist über HTTP gesperrt (`disabledPaths`), bis S1.5 „Passwort vergessen“ kommt. `auth.api.*` im Server-Code funktioniert trotzdem.
 - **Rate Limiting** von Better Auth mit `storage: 'database'` (Tabelle `RateLimit`). Die Client-IP liest Better Auth nur aus `x-client-ip`. Diesen Header setzt die Middleware immer aus `req.ip` und überschreibt damit jeden Wert vom Client.
 - Rollen sind an drei Stellen definiert und müssen synchron bleiben: Prisma-Enum `Role`, `ROLES` in `auth.ts`, `Role` in `@helpdesk/shared`.
 
@@ -85,6 +95,8 @@ Die e2e-Tests rufen dasselbe `configureApp()` auf. Neue globale Middleware gehö
 - `migrate dev` generiert **nicht** automatisch, nach jeder Schemaänderung also: Migration, dann `prisma generate`.
 - Auf Prisma **7** bleiben: Der Better-Auth-Prisma-Adapter unterstützt Prisma 8 nicht.
 - Die Modelle `User`, `Session`, `Account`, `Verification` und `RateLimit` entsprechen den Feldnamen, die Better Auth erwartet. Felder nicht umbenennen.
+- `migrate dev` ist hier nicht interaktiv nutzbar. Neue Migration: SQL mit `prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script` erzeugen, als `prisma/migrations/<zeitstempel>_<name>/migration.sql` ablegen (GRANTs, Trigger usw. von Hand ergänzen), dann `migrate deploy` und `prisma generate`.
+- **DB-Fehler über `adapter-pg`:** Fremdschlüssel kommen als `P2003`, Trigger- und CHECK-Fehler als `P2039`. Den SQLSTATE liefert `postgresErrorCode()` aus `src/prisma/db-error.ts`. Die Original-Meldung enthält Zeilendaten: nie an den Client weitergeben. Eigene Trigger nutzen eigene SQLSTATEs (`HD001` = letzter Admin).
 
 ### Mandanten-Trennung (S1.0, Details: `docs/adr/0001-mandanten-trennung.md`)
 
@@ -110,7 +122,8 @@ Regeln für den Tenant-Client:
 
 - Keine `$transaction` und kein Raw-SQL. Jede Abfrage ist ihre eigene Transaktion.
 - Abfragen innerhalb der Anfrage abwarten, denn Prisma ist lazy. Ohne Kontext gibt es keinen Tenant.
-- Die App-Rolle darf in S1.0 **nur lesen**. Schreibrechte bekommt sie gezielt per GRANT in der Story, die sie braucht.
+- Die App-Rolle bekommt Schreibrechte nur gezielt per GRANT in der Story, die sie braucht, möglichst als Spaltenrechte. Stand S1.3: auf `User` nur `UPDATE ("role", "supervisorId", "updatedAt")`, kein `INSERT`/`DELETE`.
+- `User.supervisorId` zeigt per zusammengesetztem Fremdschlüssel `(supervisorId, tenantId)` auf einen Nutzer derselben Firma. Der Trigger `user_keep_last_admin` verhindert, dass eine Firma ihren letzten Admin verliert.
 - Verschachtelte Schreibzugriffe prüft die Erweiterung nicht. Dort schützt nur RLS.
 
 **Checkliste: neue Tabelle mit `tenantId`** (eine Migration plus Code):
@@ -129,11 +142,13 @@ Die API kompiliert zu CommonJS (`module: nodenext`, kein `"type": "module"`). ES
 
 ### Web (`apps/web/src`)
 
-- `lib/auth-client.ts`: `createAuthClient()` ohne `baseURL`, also gleiche Origin über den Proxy.
-- `App.tsx` zeigt anhand von `authClient.useSession()` entweder `LoginPage` oder `HomePage`.
-- `lib/api.ts` kapselt Aufrufe der eigenen API wie `GET /api/me`.
+- `lib/auth-client.ts`: `createAuthClient()` ohne `baseURL`, also gleiche Origin über den Proxy. `inferAdditionalFields` macht `role`, `tenantId` und `supervisorId` in der Session typisiert verfügbar.
+- **React Router** (Paket `react-router`, deklarativer Modus mit `BrowserRouter`). `App.tsx`: `/passwort-setzen` ist öffentlich, sonst ohne Session `LoginPage`, mit Session `AppLayout` (Menü) und die Seiten darunter. `RequireRole` schützt Seiten wie `/mitarbeiter` (nur ADMIN). Das ist nur Komfort: Die Rechte prüft die API.
+- `lib/api.ts` kapselt Aufrufe der eigenen API und wirft `ApiError` mit Status und der Meldung des Servers. `lib/roles.ts` hat Rollen-Reihenfolge und deutsche Bezeichnungen.
+- Änderungen an bestehenden Daten (Rolle, Vorgesetzter, neuer Einladungslink) laufen über `ConfirmDialog` (Rückfrage), abgelehnte Änderungen zeigt `ErrorDialog`.
 - Alias `@/` → `src/`.
-- `buttonVariants` liegt in `components/ui/button-variants.ts`, nicht in `button.tsx`. Grund ist die Lint-Regel `react-refresh/only-export-components`. Von shadcn generierte Komponenten, die `buttonVariants` aus `@/components/ui/button` importieren, müssen angepasst werden.
+- `buttonVariants` liegt in `components/ui/button-variants.ts`, nicht in `button.tsx`. Grund ist die Lint-Regel `react-refresh/only-export-components`. Von shadcn generierte Komponenten, die `buttonVariants` aus `@/components/ui/button` importieren, müssen angepasst werden. Dasselbe gilt für andere `*Variants` (eigene Datei). `shadcn add` fragt beim Überschreiben von `button.tsx` nach: mit `yes n | pnpm exec shadcn add …` ablehnen.
+- Lint-Regeln, an die man stößt: `erasableSyntaxOnly` (keine Parameter-Properties im Konstruktor), `react-hooks/set-state-in-effect` (im Effect `promise.then(setState)` statt `setState` direkt).
 
 ## Arbeitsweise
 
@@ -169,3 +184,8 @@ Eine Story ist fertig, wenn:
   teilen sich alle Nutzer einen Rate-Limit-Zähler.
 - Node-Version festschreiben: engines in package.json, .nvmrc und das
   Docker-Image node:24.
+- Nginx braucht für den React Router einen SPA-Fallback
+  (`try_files $uri /index.html`), sonst ergibt ein Neuladen auf
+  `/mitarbeiter` oder `/passwort-setzen` einen 404.
+- `SWAGGER_ENABLED` in Produktion nicht setzen und `NODE_ENV=production`
+  setzen.
