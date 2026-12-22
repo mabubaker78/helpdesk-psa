@@ -64,7 +64,10 @@ function readHidden(prompt: string): Promise<string> {
           return;
         }
         if (char === '\u007f' || char === '\b') {
-          value = [...value].slice(0, -1).join('');
+          // Letztes sichtbares Zeichen löschen, auch wenn es aus mehreren
+          // Code Points besteht (z. B. Emoji mit Hautfarbe).
+          const graphemes = Array.from(new Intl.Segmenter().segment(value), (s) => s.segment);
+          value = graphemes.slice(0, -1).join('');
           continue;
         }
         // Übrige Steuerzeichen gehören nicht ins Passwort.
