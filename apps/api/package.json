@@ -21,7 +21,8 @@
     "test:debug": "node --inspect-brk --experimental-vm-modules -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config ./test/jest-e2e.json",
     "db:seed": "prisma db seed",
-    "db:roles": "tsx prisma/setup-roles.ts"
+    "db:roles": "tsx prisma/setup-roles.ts",
+    "db:admin-password": "tsx prisma/reset-admin-password.ts"
   },
   "dependencies": {
     "@better-auth/prisma-adapter": "~1.7.29",
