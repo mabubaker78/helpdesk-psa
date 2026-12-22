@@ -24,6 +24,7 @@ pnpm --filter api exec prisma generate    # Client nach apps/api/src/generated (
 pnpm --filter api exec prisma migrate dev
 pnpm --filter api db:roles                # LOGIN + Passwort für helpdesk_app/helpdesk_auth aus .env
 pnpm --filter api db:seed                 # Tenant + Admin aus SEED_*, Firma B aus SEED_B_* (nicht in Produktion), idempotent
+pnpm --filter api db:admin-password       # Passwort eines Admins neu setzen (Standard: SEED_ADMIN_EMAIL, sonst `-- <email>`), nur im interaktiven Terminal, beendet seine Sitzungen
 
 pnpm dev                                  # alle Pakete parallel (API :3000, Web :5173)
 pnpm -r lint | pnpm -r test | pnpm -r build
