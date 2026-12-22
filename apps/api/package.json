@@ -14,14 +14,15 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
-    "lint": "oxlint --type-aware src/ test/",
+    "lint": "oxlint --type-aware --deny-warnings src/ test/ prisma/ prisma.config.ts && tsc --noEmit --incremental false -p tsconfig.json",
     "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "test:watch": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --watch",
     "test:cov": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --coverage",
     "test:debug": "node --inspect-brk --experimental-vm-modules -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --config ./test/jest-e2e.json",
     "db:seed": "prisma db seed",
-    "db:roles": "tsx prisma/setup-roles.ts"
+    "db:roles": "tsx prisma/setup-roles.ts",
+    "db:admin-password": "tsx prisma/reset-admin-password.ts"
   },
   "dependencies": {
     "@better-auth/prisma-adapter": "~1.7.29",
